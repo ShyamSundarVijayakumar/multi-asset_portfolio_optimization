@@ -7,7 +7,7 @@ max Sharpe: SLSQP on the Sharpe ratio, started from the best frontier point
 """
 import numpy as np
 import pandas as pd
-from scipy.optimize import minimize
+from scipy.optimize import Bounds, LinearConstraint, minimize
 
 from src.optimization.portfolio import full_weights, portfolio_stats
 
@@ -26,8 +26,35 @@ def _slsqp(spec, objective, x0, target_return=None):
                      "jac": lambda x: mu_free / mu_scale})
     res = minimize(objective, x0, jac=True, method="SLSQP", bounds=[(0.0, spec.max_weight)] * len(free),
                    constraints=cons, options={"ftol": 1e-14, "maxiter": 2000})
-    assert res.success, f"SLSQP failed: {res.message}"
-    return np.clip(res.x, 0.0, spec.max_weight)
+    # Status 8 ("positive directional derivative for linesearch"): SLSQP cannot improve any further at
+    # its numerical precision. Its point is accepted only if it meets every constraint and, when the
+    # start was feasible, is no worse than the start; anything else stops the run.
+    start_feasible = _feasible(spec, x0, target_return)
+    precision_stop = (res.status == 8 and _feasible(spec, res.x, target_return)
+                      and (not start_feasible or res.fun <= objective(x0)[0] + 1e-12))
+    if res.success or precision_stop:
+        return np.clip(res.x, 0.0, spec.max_weight)
+
+    # Fallback when SLSQP does not converge (e.g. it cycles until its iteration limit): trust-constr,
+    # slower but more robust. Its answer must also meet every constraint.
+    A = np.ones((1, len(free)))
+    lin = [LinearConstraint(A, spec.budget, spec.budget)]
+    if target_return is not None:
+        lin.append(LinearConstraint(mu_free[None, :], target_return - ret_fixed, np.inf))
+    alt = minimize(objective, x0, jac=True, method="trust-constr", bounds=Bounds(0.0, spec.max_weight),
+                   constraints=lin, options={"gtol": 1e-12, "xtol": 1e-14, "maxiter": 5000})
+    assert alt.status in (1, 2) and _feasible(spec, alt.x, target_return), \
+        f"SLSQP failed ({res.message}) and trust-constr failed ({alt.message})"
+    return np.clip(alt.x, 0.0, spec.max_weight)
+
+
+def _feasible(spec, x, target_return=None, tol=1e-8):
+    """Free-asset weights within [0, cap], summing to the budget, meeting the return target."""
+    ok = abs(x.sum() - spec.budget) <= tol and (x >= -tol).all() and (x <= spec.max_weight + tol).all()
+    if target_return is not None:
+        ret = spec.mu[spec.free_idx] @ x + spec.mu[spec.fixed_idx] @ spec.fixed.to_numpy()
+        ok = ok and ret >= target_return - tol
+    return bool(ok)
 
 
 def _variance_objective(spec):

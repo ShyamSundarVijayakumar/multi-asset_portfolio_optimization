@@ -1,0 +1,110 @@
+"""Performance metrics, the winner rule and summaries (notebook 10).
+
+All metrics are measured on the daily after-tax liquidation value ("wealth"), so they are net
+of trading costs and of taxes, including taxes that holding has only deferred.
+
+Winner rule (fixed before seeing the results it is applied to): scenario B runs every
+combination of approach and rebalancing style (band, monthly) from every scheduled start date
+that leaves at least a year of data. The combination with the highest MEDIAN Sharpe ratio across
+those runs wins; the median is not moved by a few runs that happen to start just before an
+unusual rally or crash. Two measures of confidence are reported next to it:
+    Times_Best      on how many start dates each combination had the highest Sharpe
+    bootstrap gap   on the longest runs (from the first start date), every combination's Sharpe
+                    gap to the winner with a 95% paired block-bootstrap interval; an interval
+                    that contains 0 means the backtest cannot separate the two
+"""
+import numpy as np
+import pandas as pd
+
+
+def _sharpe(r, rf_daily):
+    ex = r - rf_daily
+    return ex.mean() / ex.std(ddof=1) * np.sqrt(252)
+
+
+def performance(curve, log, rf_annual, start_value):
+    """One row of metrics for one approach. curve: daily Value_EUR (before a final sale) and
+    Wealth_EUR (after it); log: the trade log; start_value: EUR invested at the start."""
+    wealth = curve["Wealth_EUR"]
+    r = wealth.pct_change().dropna()
+    rf_daily = rf_annual / 252
+    ex = r - rf_daily
+    downside = np.sqrt(np.mean(np.minimum(ex, 0.0) ** 2))
+    return pd.Series({
+        "Final_Wealth_EUR": wealth.iloc[-1],                 # after selling and paying the tax
+        "Final_Value_EUR": curve["Value_EUR"].iloc[-1],      # before the final sale
+        "Return_Annual": (wealth.iloc[-1] / start_value) ** (252 / len(r)) - 1,
+        "Volatility_Annual": r.std(ddof=1) * np.sqrt(252),
+        "Sharpe": _sharpe(r, rf_daily),
+        "Sortino": ex.mean() / downside * np.sqrt(252),
+        "Max_Drawdown": (wealth / wealth.cummax() - 1).min(),
+        "Rebalances": int(len(log) - 1),                     # trades after the first purchase
+        "Trades": int(log["Trades"].sum()),
+        "Fees_EUR": log["Fees_EUR"].sum(),
+        "Spread_EUR": log["Spread_EUR"].sum(),
+        "Tax_Paid_EUR": log["Tax_EUR"].sum(),                # paid along the way (refunds netted)
+    })
+
+
+def sharpe_difference(r_a, r_b, rf_annual, block=20, n_boot=2000, seed=0):
+    """Sharpe(a) - Sharpe(b) with a 95% circular block-bootstrap interval. Both series are
+    resampled with the same blocks (paired), and blocks keep the day-to-day dependence."""
+    rf_daily = rf_annual / 252
+    X = pd.concat([r_a, r_b], axis=1).dropna().to_numpy()
+    n = len(X)
+    rng = np.random.default_rng(seed)
+    n_blocks = int(np.ceil(n / block))
+    diffs = np.empty(n_boot)
+    for b in range(n_boot):
+        starts = rng.integers(0, n, size=n_blocks)
+        idx = ((starts[:, None] + np.arange(block)[None, :]) % n).ravel()[:n]
+        ex = X[idx] - rf_daily
+        sh = ex.mean(axis=0) / ex.std(axis=0, ddof=1) * np.sqrt(252)
+        diffs[b] = sh[0] - sh[1]
+    point = _sharpe(pd.Series(X[:, 0]), rf_daily) - _sharpe(pd.Series(X[:, 1]), rf_daily)
+    lo, hi = np.percentile(diffs, [2.5, 97.5])
+    return point, lo, hi
+
+
+def start_date_summary(sharpe):
+    """Scenario B summary per combination. sharpe: Sharpe ratio of every run, start dates (rows)
+    x combinations (columns). Times_Best counts the start dates on which a combination had the
+    highest Sharpe of all. Ordered by median Sharpe, so the winner is the first row; ties keep
+    the column order."""
+    best = sharpe.idxmax(axis=1).value_counts()
+    summary = pd.DataFrame({
+        "Runs": sharpe.count(),
+        "Median_Sharpe": sharpe.median(),
+        "Worst_Sharpe": sharpe.min(),
+        "Best_Sharpe": sharpe.max(),
+        "Times_Best": [int(best.get(c, 0)) for c in sharpe.columns],
+    }, index=sharpe.columns)
+    return summary.sort_values("Median_Sharpe", ascending=False, kind="stable")
+
+
+def gaps_to_winner(returns, winner, rf_annual, block=20, n_boot=2000, seed=0):
+    """Every combination's Sharpe ratio on `returns` (daily after-tax returns of runs over the same
+    days, one column per combination) and its gap to the winner with a 95% bootstrap interval.
+    Separable_from_Winner is True when the whole interval is above 0. Rows keep the column order."""
+    rf_daily = rf_annual / 252
+    rows = []
+    for name in returns.columns:
+        row = {"Sharpe_Full_Run": _sharpe(returns[name].dropna(), rf_daily)}
+        if name == winner:
+            row.update(Gap_to_Winner=0.0, CI_Low=np.nan, CI_High=np.nan, Separable_from_Winner=np.nan)
+        else:
+            point, lo, hi = sharpe_difference(returns[winner], returns[name], rf_annual, block, n_boot, seed)
+            row.update(Gap_to_Winner=point, CI_Low=lo, CI_High=hi, Separable_from_Winner=bool(lo > 0.0))
+        rows.append(row)
+    return pd.DataFrame(rows, index=returns.columns)
+
+
+def window_summary(windows, approaches, benchmark="Equal weight"):
+    """Scenario A summary per approach: number of windows, median / mean / worst / best after-tax
+    window return, and in how many windows it ended above the benchmark started on the same day."""
+    r = windows.pivot(index="Start", columns="Approach", values="Return")[list(approaches)]
+    out = pd.DataFrame({"Windows": r.count(), "Median": r.median(), "Mean": r.mean(),
+                        "Worst": r.min(), "Best": r.max(),
+                        f"Beats_{benchmark.replace(' ', '_')}": r.gt(r[benchmark], axis=0).sum().astype(float)})
+    out.loc[benchmark, f"Beats_{benchmark.replace(' ', '_')}"] = np.nan
+    return out

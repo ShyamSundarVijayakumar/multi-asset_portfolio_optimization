@@ -8,7 +8,8 @@ from pathlib import Path
 Broker Statement Extraction Module
 ----------------------------------
 Multi-Source Broker Statement Parser
-Standardizes financial data (Buy/Sell/Dividends) from PDF & CSV exports into unified EUR metrics.
+Standardizes financial data (buys, sells, dividends; for source C also interest and cash movements)
+from PDF & CSV exports into unified EUR metrics.
 """
 
 def clean_decimal(val):
@@ -280,79 +281,160 @@ def extract_source_b(file_path, text):
     return data
 
 # for source c
+# How each action type of a source C export is recorded. Orders (market, limit, stop) become buy / sell and
+# every dividend action (including the broker's dividend corrections) becomes dividend; the rest is listed
+# here. Action types that are not covered are skipped and printed, so a new type never goes unnoticed.
+SOURCE_C_TYPES = {
+    "interest on cash": "interest",      # interest on uninvested cash
+    "deposit": "deposit",
+    "withdrawal": "withdrawal",
+    "result adjustment": "adjustment",   # small cash correction by the broker
+    "stock acquisition": "buy",          # shares received in a corporate action, at the price the broker states
+    "spin off": "buy",                   # shares of a spun-off company received, at the price the broker states
+    "equity rights": "rights_sale",      # subscription rights sold for you: the proceeds are a gain (cost 0)
+}
+NO_CASH_ACTIONS = ("spin off",)          # shares credited without a cash movement, whatever 'Total' shows
+CASH_ONLY_TYPES = ("interest", "deposit", "withdrawal", "adjustment", "dividend")   # may come without an ISIN
+# costs charged with a transaction; each has its own currency column, and a layout may lack any of them
+SOURCE_C_FEES = ("Currency conversion fee", "French transaction tax", "Stamp duty reserve tax",
+                 "Transaction fee", "Finra fee", "Deposit fee")
+
+
+def _to_float(val):
+    """Float from a number written with '.' or ',' as decimal separator (same rules as
+    clean_decimal, but not rounded); NaN if there is no number."""
+    val = re.sub(r"[^\d.,eE+-]", "", str(val))
+    if "," in val and "." in val:
+        val = val.replace(",", "") if val.rfind(".") > val.rfind(",") else val.replace(".", "").replace(",", ".")
+    else:
+        val = val.replace(",", ".")
+    try:
+        return float(val)
+    except ValueError:
+        return float("nan")
+
+
+def _numbers(df, column):
+    """A column as floats, 0 where empty. A column this export layout does not have is all 0;
+    text values (e.g. '1.234,56' or 'Not available') are parsed with _to_float."""
+    if column not in df:
+        return pd.Series(0.0, index=df.index)
+    values = df[column]
+    if not pd.api.types.is_numeric_dtype(values):
+        values = values.map(_to_float)
+    return values.astype(float).fillna(0.0)
+
+
+def _text(df, column):
+    """A text column with surrounding spaces removed, '' where empty or missing."""
+    if column not in df:
+        return pd.Series("", index=df.index)
+    return df[column].fillna("").astype(str).str.strip()
+
+
+def _dates(times):
+    """Transaction dates as 'YYYY-MM-DD' from both time formats: newer exports write
+    'YYYY-MM-DD HH:MM:SS+00:00' (UTC), older ones 'DD/MM/YYYY HH:MM' (day first)."""
+    day = times.astype(str).str.strip().str.split().str[0]
+    iso = day.str.match(r"\d{4}-")
+    parsed = pd.to_datetime(day.where(iso), format="%Y-%m-%d", errors="coerce")
+    parsed = parsed.fillna(pd.to_datetime(day.where(~iso), format="mixed", dayfirst=True, errors="coerce"))
+    return parsed.dt.strftime("%Y-%m-%d").fillna("00.00.0000")
+
+
+def _source_c_types(action):
+    """Record type per row from the lower-case action names; '' for action types that are not covered."""
+    mapped = action.map(SOURCE_C_TYPES)
+    return (pd.Series("", index=action.index)
+            .mask(action.str.contains(r"\bbuy\b"), "buy")
+            .mask(action.str.contains(r"\bsell\b"), "sell")
+            .mask(action.str.contains("dividend|distribution"), "dividend")
+            .mask(mapped.notna(), mapped))
+
+
 def extract_source_c_csv(file_path):
+    """All records of a source C CSV export that matter for the portfolio, with amounts in EUR:
+    trades, dividends, interest on cash, deposits and withdrawals, the broker's cash corrections,
+    shares received in corporate actions (stock acquisitions, spin-offs) and sold subscription
+    rights. Action types that are not covered are skipped and printed.
+
+    Works with every export layout: the time column is 'Time' (older exports) or 'Time (UTC)'
+    (newer ones), and columns that only one layout has are not needed.
+
+    Corporate actions are recorded exactly as the broker states them: shares that are replaced
+    are sold (automatically, by the broker) and the new shares are bought at the stated price.
+
+    Currency conversion: a foreign amount is converted with the row's 'Exchange rate', but the
+    export quotes that rate one way for trades (foreign units per EUR, e.g. 1.19 USD) and the
+    other way for dividends (EUR per foreign unit, e.g. 0.86). For each row the direction used is
+    the one that reproduces the row's EUR 'Total', so any currency and either quote works.
+    'Total' is in the account currency (EUR); a dividend's 'Total' is the amount credited, i.e.
+    already after withholding tax.
+
+    Cash: 'cash_flow_eur' is each row's effect on the cash held at the broker - the 'Total' paid
+    for purchases (negative) and received for everything else (sales, dividends, interest,
+    deposits; withdrawals and corrections already carry their sign). The portfolio engine adds
+    these up into the broker's cash balance. Rows without an ISIN (interest, deposits, ...) get
+    ISIN 'cash'.
+
+    Precision: share quantities keep 8 decimals and prices 6, as fractional shares are common;
+    money amounts are rounded to cents.
+    """
     df = pd.read_csv(file_path)
-    
-    # Filter for relevant actions
-    relevant_actions = ["Market buy", "Market sell", "Dividend", "Distribution"]
-    df = df[df['Action'].str.contains('|'.join(relevant_actions), case=False, na=False)].copy()
-    
-    results = []
-    for _, row in df.iterrows():
-        action = str(row['Action']).lower()
-        
-        # Normalize type
-        trans_type = "dividend" if "div" in action or "dist" in action else action.replace("market ", "")
-        
-        # --- Safely Extract Exchange Rate ---
-        # Default to 1.0 to prevent division by zero errors
-        try:
-            ex_rate_str = str(row.get('Exchange rate', '1')).replace(',', '.')
-            exchange_rate = float(re.sub(r'[^\d.]', '', ex_rate_str))
-            if exchange_rate == 0: exchange_rate = 1.0
-        except ValueError:
-            exchange_rate = 1.0
+    df.columns = df.columns.str.strip()
+    time_col = next((c for c in df.columns if c.startswith("Time")), None)
+    if time_col is None or "Action" not in df:
+        raise KeyError(f"no 'Action' or 'Time' column in {file_path.name} - unknown export layout")
 
-        # --- Extract numeric values using your clean_decimal function ---
-        raw_price = float(clean_decimal(str(row.get('Price / share', '0'))))
-        raw_tax   = float(clean_decimal(str(row.get('Withholding tax', '0'))))
-        raw_fee   = float(clean_decimal(str(row.get('Currency conversion fee', '0'))))
-        raw_total = float(clean_decimal(str(row.get('Total', '0'))))
-        
-        # --- Currency Conversions (USD to EUR) ---
-        
-        # 1. Price Conversion
-        price_curr = str(row.get('Currency (Price / share)', '')).strip().upper()
-        result_curr = str(row.get('Currency (Result)', '')).strip().upper()
-        
-        # If Price is USD and Result is EUR, or it's a USD Dividend
-        if price_curr == 'USD' and (result_curr == 'EUR' or trans_type == 'dividend'):
-            raw_price = raw_price / exchange_rate
-            
-        # 2. Tax Conversion
-        tax_curr = str(row.get('Currency (Withholding tax)', '')).strip().upper()
-        if tax_curr == 'USD':
-            raw_tax = raw_tax / exchange_rate
-            
-        # 3. Broker Fee Conversion
-        fee_curr = str(row.get('Currency (Currency conversion fee)', '')).strip().upper()
-        if fee_curr == 'USD':
-            raw_fee = raw_fee / exchange_rate
+    action = _text(df, "Action").str.lower()
+    trans_type = _source_c_types(action)
+    skipped = df.loc[trans_type == "", "Action"].value_counts()
+    if not skipped.empty:
+        print(f"   {file_path.name}: skipped " + ", ".join(f"'{a}' ({n})" for a, n in skipped.items()))
+    keep = trans_type != ""
+    df, action, trans_type = df[keep], action[keep], trans_type[keep]
+    if df.empty:
+        return []
 
-        # --- Build Output Dictionary ---
-        data = {
-            "file_original": file_path.name,
-            "date": str(row['Time']).split()[0],
-            "isin": row.get('ISIN', 'Unknown'),
-            "security_name": str(row.get('Name', 'Unknown')).replace(" ", "_"),
-            "type": trans_type,
-            "quantity": clean_decimal(str(row.get('No. of shares', '0'))),
-            "price": f"{raw_price:.2f}",
-            "currency": "EUR", # standardize to EUR after conversions
-            "tax_withheld": f"{raw_tax:.2f}",
-            "broker_fee": f"{raw_fee:.2f}",
-            "dividend_after_taxes": "0.00"
-        }
-        
-        # --- Dividend Calculation ---
-        # Logic: Total - Withholding tax
-        if trans_type == "dividend":
-            div_after_taxes = raw_total - raw_tax
-            data["dividend_after_taxes"] = f"{div_after_taxes:.2f}"
-            
-        results.append(data)
-        
-    return results
+    shares, price, total = _numbers(df, "No. of shares"), _numbers(df, "Price / share"), _numbers(df, "Total")
+    rate = _numbers(df, "Exchange rate").replace(0.0, 1.0)
+
+    # factor from the row's foreign currency to EUR: 1 / rate or rate, whichever reproduces Total
+    gross = shares * price
+    divide = ((gross / rate - total).abs() <= (gross * rate - total).abs()) | (total == 0)
+    to_eur = (1.0 / rate).where(divide, rate)
+
+    def in_eur(column):
+        """A column's amounts in EUR, converted only where its currency column names a foreign
+        currency (a foreign tax or fee is in the same currency as the price)."""
+        foreign = ~_text(df, f"Currency ({column})").str.upper().isin(["", "EUR"])
+        amount = _numbers(df, column)
+        return amount.where(~foreign, amount * to_eur)
+
+    # cash at the broker: purchases pay Total, share credits without payment move nothing, the rest receive it
+    cash_flow = total.where(trans_type != "buy", -total).where(~action.isin(NO_CASH_ACTIONS), 0.0)
+
+    # rows without an ISIN: cash records get ISIN 'cash' and name 'Cash', anything else 'Unknown'
+    fallback = pd.Series("Unknown", index=df.index).mask(trans_type.isin(CASH_ONLY_TYPES), "cash")
+    isin = _text(df, "ISIN").mask(lambda s: s.eq(""), fallback)
+    name = _text(df, "Name").mask(lambda s: s.eq(""), fallback.replace("cash", "Cash"))
+
+    out = pd.DataFrame({
+        "file_original": file_path.name,
+        "date": _dates(df[time_col]),
+        "isin": isin,
+        "security_name": name.str.replace(" ", "_"),
+        "type": trans_type,
+        "quantity": shares.round(8),
+        "price": in_eur("Price / share").round(6),
+        "currency": "EUR",
+        "tax_withheld": in_eur("Withholding tax").round(2),
+        "broker_fee": sum(in_eur(fee) for fee in SOURCE_C_FEES).round(2),
+        "dividend_after_taxes": total.where(trans_type == "dividend", 0.0).round(2),
+        "interest_after_taxes": total.where(trans_type == "interest", 0.0).round(2),
+        "cash_flow_eur": cash_flow.round(2) + 0.0,   # + 0.0 turns -0.0 into 0.0
+    })
+    return out.to_dict("records")
 
 # for source d
 ticker_isin_map = {}

@@ -42,6 +42,26 @@ FILES = {
 }
 
 # =============================================================================
+# Manually Entered Assets & Broker Cash
+# =============================================================================
+
+# Personal values are read from the .env file, never written in the code:
+#   LOCAL_CURRENCY      currency of assets in portfolio_platform5_input.csv that are valued in a local
+#                       currency; their EUR rate on the purchase date is in the column eur<currency>_rate
+#   LOCAL_COUNTRY       country shown for those assets
+#   GOLD_PURITY_KARAT   purity of physical gold (24 = pure gold)
+#   METAL_PRICE_FACTOR  local price of physical gold and silver relative to the world price (taxes, premiums)
+LOCAL_CURRENCY = os.getenv("LOCAL_CURRENCY", "EUR").strip().upper()
+LOCAL_COUNTRY = os.getenv("LOCAL_COUNTRY", "Unknown").strip()
+GOLD_PURITY_KARAT = float(os.getenv("GOLD_PURITY_KARAT", "24"))
+METAL_PRICE_FACTOR = float(os.getenv("METAL_PRICE_FACTOR", "1.0"))
+LOCAL_FX_COLUMN = f"eur{LOCAL_CURRENCY.lower()}_rate"
+
+# Interest (% a year) on uninvested broker cash. The bond asset class series (FILES["bond"])
+# is this cash growing at this rate.
+CASH_INTEREST_RATE = 3.5
+
+# =============================================================================
 # Yahoo Finance
 # =============================================================================
 

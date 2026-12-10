@@ -342,6 +342,15 @@ def _dates(times):
     return parsed.dt.strftime("%Y-%m-%d").fillna("00.00.0000")
 
 
+def _amount(df):
+    """Amount moved per record, in the account currency (EUR): 'Total' in older exports, 'Net Total'
+    in the newest ones; where that is empty, 'Gross Total' if it is in EUR."""
+    amount = _numbers(df, "Total" if "Total" in df else "Net Total")
+    gross_in_eur = _text(df, "Currency (Gross Total)").str.upper().isin(["", "EUR"])
+    gross = _numbers(df, "Gross Total").where(gross_in_eur, 0.0)
+    return amount.where(amount != 0, gross)
+
+
 def _source_c_types(action):
     """Record type per row from the lower-case action names; '' for action types that are not covered."""
     mapped = action.map(SOURCE_C_TYPES)
@@ -359,7 +368,11 @@ def extract_source_c_csv(file_path):
     rights. Action types that are not covered are skipped and printed.
 
     Works with every export layout: the time column is 'Time' (older exports) or 'Time (UTC)'
-    (newer ones), and columns that only one layout has are not needed.
+    (newer ones). The amount moved is 'Total', or 'Net Total' in the newest exports; a record
+    whose 'Net Total' is empty takes its 'Gross Total' (when that is in EUR). In the newest exports
+    'Taxes' replaces 'Withholding tax' (taxes are reported as taxes on every record type, never as
+    fees). Columns that only one layout has are not needed. A deposit, withdrawal or interest
+    record left without an amount is reported, as it would make the cash balance wrong.
 
     Corporate actions are recorded exactly as the broker states them: shares that are replaced
     are sold (automatically, by the broker) and the new shares are bought at the stated price.
@@ -371,9 +384,10 @@ def extract_source_c_csv(file_path):
     'Total' is in the account currency (EUR); a dividend's 'Total' is the amount credited, i.e.
     already after withholding tax.
 
-    Cash: 'cash_flow_eur' is each row's effect on the cash held at the broker - the 'Total' paid
-    for purchases (negative) and received for everything else (sales, dividends, interest,
-    deposits; withdrawals and corrections already carry their sign). The portfolio engine adds
+    Cash: 'cash_flow_eur' is each row's effect on the cash held at the broker: purchases and
+    withdrawals take money out, sales, deposits, interest and sold rights bring it in, whatever
+    sign the export writes; dividends and the broker's corrections keep their sign (a correction
+    can be negative). The portfolio engine adds
     these up into the broker's cash balance. Rows without an ISIN (interest, deposits, ...) get
     ISIN 'cash'.
 
@@ -396,8 +410,13 @@ def extract_source_c_csv(file_path):
     if df.empty:
         return []
 
-    shares, price, total = _numbers(df, "No. of shares"), _numbers(df, "Price / share"), _numbers(df, "Total")
+    shares, price, total = _numbers(df, "No. of shares"), _numbers(df, "Price / share"), _amount(df)
     rate = _numbers(df, "Exchange rate").replace(0.0, 1.0)
+    no_amount = trans_type.isin(["deposit", "withdrawal", "interest"]) & (total == 0)
+    if no_amount.any():
+        amount_columns = [c for c in df.columns if c.lower().endswith("total")]
+        print(f"   WARNING {file_path.name}: {no_amount.sum()} deposit/withdrawal/interest records have no amount "
+              f"in {amount_columns}; the cash balance will be wrong")
 
     # factor from the row's foreign currency to EUR: 1 / rate or rate, whichever reproduces Total
     gross = shares * price
@@ -411,8 +430,13 @@ def extract_source_c_csv(file_path):
         amount = _numbers(df, column)
         return amount.where(~foreign, amount * to_eur)
 
-    # cash at the broker: purchases pay Total, share credits without payment move nothing, the rest receive it
-    cash_flow = total.where(trans_type != "buy", -total).where(~action.isin(NO_CASH_ACTIONS), 0.0)
+    # cash at the broker: the direction comes from the record type (exports differ in the sign they write);
+    # dividends and corrections keep their sign, share credits without payment move nothing
+    money_out = trans_type.isin(["buy", "withdrawal"])
+    signed = trans_type.isin(["dividend", "adjustment"])
+    cash_flow = total.where(signed, total.abs().where(~money_out, -total.abs()))
+    cash_flow = cash_flow.where(~action.isin(NO_CASH_ACTIONS), 0.0)
+    is_dividend = trans_type == "dividend"
 
     # rows without an ISIN: cash records get ISIN 'cash' and name 'Cash', anything else 'Unknown'
     fallback = pd.Series("Unknown", index=df.index).mask(trans_type.isin(CASH_ONLY_TYPES), "cash")
@@ -428,10 +452,10 @@ def extract_source_c_csv(file_path):
         "quantity": shares.round(8),
         "price": in_eur("Price / share").round(6),
         "currency": "EUR",
-        "tax_withheld": in_eur("Withholding tax").round(2),
+        "tax_withheld": (in_eur("Withholding tax") + in_eur("Taxes")).round(2),   # 'Taxes': newest exports
         "broker_fee": sum(in_eur(fee) for fee in SOURCE_C_FEES).round(2),
-        "dividend_after_taxes": total.where(trans_type == "dividend", 0.0).round(2),
-        "interest_after_taxes": total.where(trans_type == "interest", 0.0).round(2),
+        "dividend_after_taxes": total.where(is_dividend, 0.0).round(2),
+        "interest_after_taxes": total.abs().where(trans_type == "interest", 0.0).round(2),
         "cash_flow_eur": cash_flow.round(2) + 0.0,   # + 0.0 turns -0.0 into 0.0
     })
     return out.to_dict("records")

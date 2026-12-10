@@ -3,6 +3,8 @@ import numpy as np
 import plotly.express as px
 import gc
 from pathlib import Path
+from plotly.offline import get_plotlyjs_version
+from src.config import FILES
 import logging
 import faulthandler
 faulthandler.enable()
@@ -141,7 +143,8 @@ def compute_portfolio_weights(positions_path, mapper_path):
             
             if pd.notna(ticker) and ticker not in ['', 'nan']:
                 weights_dict[ticker] = weights_dict.get(ticker, 0) + weight
-            elif 'bonds' in isin:
+            elif 'bonds' in isin or isin.startswith('cash'):
+                # bonds entered by hand and uninvested broker cash share the cash series (FILES['bond'])
                 weights_dict['bonds'] = weights_dict.get('bonds', 0) + weight
             elif 'real_estate' in isin or 'real estate' in isin:
                 weights_dict['real_estate'] = weights_dict.get('real_estate', 0) + weight
@@ -271,7 +274,7 @@ def build_master_dashboard(tabs_data, kpi_data, out_path: Path):
     <html>
     <head>
         <title>Portfolio Risk Master Dashboard</title>
-        <script src="https://cdn.plot.ly/plotly-latest.min.js"></script>
+        <script src="https://cdn.plot.ly/plotly-{get_plotlyjs_version()}.min.js"></script>
         <link rel="stylesheet" type="text/css" href="https://cdn.datatables.net/1.13.6/css/jquery.dataTables.min.css">
         <script src="https://code.jquery.com/jquery-3.7.0.min.js"></script>
         <script src="https://cdn.datatables.net/1.13.6/js/jquery.dataTables.min.js"></script>
@@ -434,7 +437,8 @@ def run_portfolio_analytics(processed_dir: Path, chart_dir: Path, positions_csv:
         ret = df['Index_Value'].pct_change()
         macro_returns_dict[class_name] = pd.to_numeric(ret, errors='coerce')
 
-    standalone = {'Bonds': 'bonds.csv', 'Real Estate': 'real_estate.csv'}
+    # single-series asset classes: the cash series (bond class) and real estate, named as in src/config.py
+    standalone = {'Cash & Bonds': FILES['bond'].name, 'Real Estate': FILES['real_estate'].name}
     for name, filename in standalone.items():
         file_path = target_dir / filename
         if file_path.exists():
@@ -442,7 +446,7 @@ def run_portfolio_analytics(processed_dir: Path, chart_dir: Path, positions_csv:
             df.index = pd.to_datetime(df.index, dayfirst=True, format='mixed').tz_localize(None).normalize()
             ret = pd.to_numeric(df['Daily_Return_EUR'], errors='coerce')
             macro_returns_dict[name] = ret
-            key = 'bonds' if name == 'Bonds' else 'real_estate'
+            key = 'bonds' if name == 'Cash & Bonds' else 'real_estate'
             all_individual_returns[key] = ret
 
     # 3. TRUE PORTFOLIO METRICS

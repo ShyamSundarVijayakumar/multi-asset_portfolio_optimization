@@ -4,6 +4,8 @@ import yfinance as yf
 from pathlib import Path
 import logging
 
+from src.config import LOCAL_CURRENCY, LOCAL_FX_COLUMN, CASH_INTEREST_RATE, FILES
+
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
 
@@ -21,9 +23,11 @@ class PortfolioMarketSimulator:
         # Initialize modern random number generator for true stochastic modeling
         self.rng = np.random.default_rng()
 
-    def _fetch_historical_fx(self, ticker: str = 'EURINR=X') -> pd.Series:
+    def _fetch_historical_fx(self, ticker: str = None) -> pd.Series:
+        """Daily EUR -> local currency rate (LOCAL_CURRENCY in .env), cached in the market data folder."""
         if self.fx_series is not None:
             return self.fx_series
+        ticker = ticker or f"EUR{LOCAL_CURRENCY}=X"
     
         logger.info(f"Checking historical FX data for {ticker}...")
         file_path = self.market_data_dir / f"{ticker}_history.csv"
@@ -243,16 +247,29 @@ class PortfolioMarketSimulator:
                         continue
         return default_val
 
+    def build_cash_series(self) -> Path:
+        """Daily value of uninvested broker cash earning CASH_INTEREST_RATE % a year (src/config.py),
+        as an index that starts at 100: only its returns are used, the cash amounts themselves come
+        from the portfolio engine. This is the series of the bond asset class, saved as FILES['bond']."""
+        values = self._generate_synthetic_path(CASH_INTEREST_RATE, 0.0, 100.0, self.start_date, is_risk_free=True)
+        df_cash = pd.DataFrame({'Total_Holding_Value_EUR': values})
+        df_cash['Daily_Return_EUR'] = df_cash['Total_Holding_Value_EUR'].pct_change().fillna(0)
+        out_path = self.output_dir / FILES['bond'].name
+        df_cash.to_csv(out_path)
+        logger.info(f"Saved the cash series ({CASH_INTEREST_RATE}% a year) as {out_path.name}")
+        return out_path
+
     def process_portfolio(self):
+            """Writes the cash series (FILES['bond']) and one synthetic value path per real estate or
+            bond row of the manual input file (rows whose ISIN contains 'real_estate' or 'bonds')."""
+            self.build_cash_series()
             try:
                 df_input = pd.read_csv(self.input_csv_path)
                 df_input.columns = df_input.columns.str.strip().str.lower()
             except Exception as e:
                 logger.error(f"Could not read input CSV file: {e}")
                 return
-                
-            fx_history = self._fetch_historical_fx()
-    
+
             for index, row in df_input.iterrows():
                 raw_id = str(row.get('isin', row.get('security_name', f'asset_{index}'))).strip().lower()
                 if not ('real_estate' in raw_id or 'bonds' in raw_id):
@@ -267,13 +284,17 @@ class PortfolioMarketSimulator:
                     unit_price_eur = float(row['price'])
                     ann_return_local = float(row['annual_return'])
                     volatility_local = float(row['volatility_rate'])
-                    fx_rate_flag = float(row['eurinr_rate'])
+                    fx_rate_flag = float(row.get(LOCAL_FX_COLUMN, 0.0))   # > 0: bought in the local currency
                 except (ValueError, KeyError, TypeError) as e:
                     logger.error(f"Skipping row {index} in file '{self.input_csv_path.name}'due to data error: {e}")
                     continue
     
                 asset_id = str(row.get('isin', f'asset_{index}'))
                 safe_filename = str(asset_id).strip().replace(" ", "_").lower()
+                if f"{safe_filename}.csv" == FILES['bond'].name:
+                    logger.warning(f"Skipping row {index} ('{asset_id}'): its file would replace the cash series "
+                                   f"{FILES['bond'].name}; give it another ISIN, e.g. bonds_01")
+                    continue
                 total_invested_eur = quantity * unit_price_eur
                 
                 parsed_date = None
@@ -290,6 +311,7 @@ class PortfolioMarketSimulator:
                     anchor_date = max(self.start_date, min(self.end_date, parsed_date))
     
                 if fx_rate_flag > 0:
+                    fx_history = self._fetch_historical_fx()
                     fx_on_purchase = fx_history.loc[anchor_date]
                     initial_local_principal = total_invested_eur * fx_on_purchase
                     
@@ -297,8 +319,8 @@ class PortfolioMarketSimulator:
                         ann_return_local, volatility_local, initial_local_principal, anchor_date
                     )
                     df_asset = pd.DataFrame({'Total_Holding_Value_Local': local_value_path}, index=self.dates)
-                    df_asset['Exchange_Rate_EUR_INR'] = fx_history
-                    df_asset['Total_Holding_Value_EUR'] = df_asset['Total_Holding_Value_Local'] / df_asset['Exchange_Rate_EUR_INR']
+                    df_asset['Exchange_Rate_EUR_Local'] = fx_history
+                    df_asset['Total_Holding_Value_EUR'] = df_asset['Total_Holding_Value_Local'] / df_asset['Exchange_Rate_EUR_Local']
                 else:
                     local_value_path = self._generate_synthetic_path(
                         ann_return_local, volatility_local, total_invested_eur, anchor_date

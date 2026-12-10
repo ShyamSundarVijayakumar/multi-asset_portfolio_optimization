@@ -3,6 +3,7 @@ import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
 from pathlib import Path
+from plotly.offline import get_plotlyjs_version
 
 PROFESSIONAL_PALETTE = [
     '#E6194B', '#3CB44B', '#FFE119', '#4363D8', '#F58231', 
@@ -20,6 +21,8 @@ def determine_asset_class(row, etf_vars):
     
     if any(x and (name == x or isin == str(x).upper().strip()) for x in etf_vars):
         return "ETF"
+    elif sector == "cash" or isin.startswith("CASH"):
+        return "Cash"
     elif "BOND" in isin or "bond" in name_lower:
         return "Bonds"
     elif isin.startswith("CRYPTO CURRENCY") or sector == "cryptocurrency":
@@ -201,13 +204,16 @@ def generate_master_dashboard(file_positions, file_summary, file_look_through, e
     except Exception as e:
         print(f"Could not generate Yearly PnL chart: {e}")
         
-    # --- 8. YEAR-OVER-YEAR DIVIDEND TRACKING ---
+    # --- 8. YEAR-OVER-YEAR DIVIDEND & INTEREST INCOME ---
     try:
         df_div = pd.read_excel(file_summary, sheet_name='Performance Metrics')
         
         if 'Performance Metric' in df_div.columns and 'Value' in df_div.columns:
-            # Filter rows that look like "Dividends Collected in XXXX (EUR)"
-            df_div_filtered = df_div[df_div['Performance Metric'].str.contains('Dividends Collected in', na=False, case=False)].copy()
+            # Rows like "Dividends Collected in 2025 (EUR)" and "Interest Collected in 2025 (EUR)"
+            metric = df_div['Performance Metric'].astype(str)
+            is_income = metric.str.contains('(?:Dividends|Interest) Collected in', na=False, case=False)
+            df_div_filtered = df_div[is_income].copy()
+            df_div_filtered['Income'] = metric.str.extract(r'^(Dividends|Interest)', expand=False)
             
             # Extract the 4-digit year from the text string using regex
             df_div_filtered['Year'] = df_div_filtered['Performance Metric'].str.extract(r'(\d{4})')
@@ -221,11 +227,12 @@ def generate_master_dashboard(file_positions, file_summary, file_look_through, e
                 df_div_filtered, 
                 x='Year_Str', 
                 y='Value',
-                title="Year-over-Year Dividend Income",
+                color='Income',
+                barmode='group',
+                title="Year-over-Year Dividend & Interest Income",
                 text_auto='.2s',
-                labels={'Value': 'Dividends (EUR)', 'Year_Str': 'Year'},
-                color='Value', 
-                color_continuous_scale=['#FCF3CF', '#2ECC71']
+                labels={'Value': 'Income (EUR)', 'Year_Str': 'Year'},
+                color_discrete_map={'Dividends': '#2ECC71', 'Interest': '#3498DB'}
             )
             
             fig_div.update_layout(
@@ -254,6 +261,14 @@ def generate_master_dashboard(file_positions, file_summary, file_look_through, e
     html_tables['Table_Positions'] = create_html_table(df_pos_sorted, drop_cols=['Native Currency', 'Asset Class'])
     html_tables['Table_LookThrough'] = create_html_table(df_look_sorted, drop_cols=['Source', 'Group Key'])
 
+    # --- 10. DATA ISSUES (written by the portfolio engine next to the positions file) ---
+    file_issues = Path(file_positions).parent / "Data_Issues.csv"
+    df_issues = pd.read_csv(file_issues) if file_issues.exists() else pd.DataFrame()
+    if df_issues.empty:
+        html_tables['Data_Issues'] = '<p style="padding: 20px;">No data issues found.</p>'
+    else:
+        html_tables['Data_Issues'] = create_html_table(df_issues)
+
     # --- HTML WEB PAGE GENERATOR ---
     html_divs = ""
     buttons = ""
@@ -262,7 +277,7 @@ def generate_master_dashboard(file_positions, file_summary, file_look_through, e
     for i, (name, fig) in enumerate(figures.items()):
         display_style = "block" if i == 0 else "none"
         active_class = "active" if i == 0 else ""
-        div_html = fig.to_html(full_html=False, include_plotlyjs='cdn' if i==0 else False)
+        div_html = fig.to_html(full_html=False, include_plotlyjs=False)   # plotly.js is loaded once in <head>
         buttons += f'<button class="tablinks {active_class}" onclick="openTab(event, \'{name}\')">{name.replace("_", " ")}</button>\n'
         html_divs += f'<div id="{name}" class="tabcontent" style="display:{display_style};">{div_html}</div>\n'
         
@@ -280,7 +295,7 @@ def generate_master_dashboard(file_positions, file_summary, file_look_through, e
         <html>
         <head>
             <title>Portfolio Master Dashboard</title>
-            <script src="https://cdn.plot.ly/plotly-latest.min.js"></script>
+            <script src="https://cdn.plot.ly/plotly-{get_plotlyjs_version()}.min.js"></script>
             <link rel="stylesheet" type="text/css" href="https://cdn.datatables.net/1.13.6/css/jquery.dataTables.min.css">
             <script src="https://code.jquery.com/jquery-3.7.0.min.js"></script>
             <script src="https://cdn.datatables.net/1.13.6/js/jquery.dataTables.min.js"></script>

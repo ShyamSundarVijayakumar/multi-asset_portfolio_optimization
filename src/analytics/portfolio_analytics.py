@@ -1,16 +1,17 @@
 import pandas as pd
 import numpy as np
 import plotly.express as px
+import plotly.graph_objects as go
 import gc
+from datetime import datetime
 from pathlib import Path
-from plotly.offline import get_plotlyjs_version
+from src.analytics import dashboard_theme as theme
 from src.config import FILES
 import logging
 import faulthandler
 faulthandler.enable()
 
 logging.basicConfig(level=logging.INFO, format='%(levelname)s: %(message)s')
-CHART_TEMPLATE = "plotly_white"
 
 # ==========================================
 # 1. DATA PROCESSING & MATH ENGINE
@@ -174,207 +175,99 @@ def get_sharpe_highlight(val):
     else: return f"<b>{val:.2f} (⭐ Excellent / Exceptional)</b>"
 
 def create_html_table(df):
+    """Metrics table: percentages, and risk ratings with their scale on hover."""
     df_styled = df.copy()
     df_styled['Annualized Return'] = df_styled['Annualized Return'].apply(lambda x: f"{x:.2%}")
-    
+
     df_styled['Annualized Volatility'] = df_styled['Annualized Volatility'].apply(
         lambda x: f'<span title="Measures dispersion around the mean (historical volatility brackets:\n<10% Low Risk\n10-20% Moderate\n20-30% High\n>30% Very High)">{get_vol_highlight(x)}</span>'
     )
     df_styled['Sharpe Ratio'] = df_styled['Sharpe Ratio'].apply(
         lambda x: f'<span title="Excess return per unit of volatility relative to a risk-free rate.\nInterpretation Scale:\n<1.0: Sub-par / Weak return-to-risk\n1.0-1.99: Good / Balanced\n2.0-2.99: Very Good / Highly efficient\n>=3.0: Excellent / Outstanding">{get_sharpe_highlight(x)}</span>'
     )
-        
-    html_table = df_styled.to_html(classes="custom-table display", index=False, justify="left", border=0, escape=False)
-    return f'<div class="table-container" style="margin-top: 20px;">\n{html_table}\n</div>'
+    return theme.table_card("Annualized metrics", theme.datatable(df_styled, escape=False))
 
 
 def get_plotly_divs(corr_matrix, summary_df, returns_df, matrix_css):
+    """The three chart cards of a tab: correlation matrix, risk vs. return, daily return distribution."""
     n_assets = len(corr_matrix.columns)
-    show_text = n_assets <= 15
-    
-    if matrix_css == "full-width":
-        matrix_height = max(720, n_assets * 28)
-        left_margin = max(110, min(n_assets * 7, 200))
-        bottom_margin = max(110, min(n_assets * 7, 200))
-    else:
-        matrix_height = max(600, n_assets * 28)
-        left_margin = 60
-        bottom_margin = 110
+    show_text = n_assets <= 15          # values and names on the marks only while they stay readable
+    wide_matrix = matrix_css == "full-width"
+    matrix_height = max(620 if wide_matrix else 500, n_assets * 28)
 
     fig_corr = px.imshow(
-        corr_matrix.round(2), text_auto=show_text, 
-        color_continuous_scale='RdBu_r', zmin=-1, zmax=1,
-        title="Correlation Matrix", template=CHART_TEMPLATE
+        corr_matrix.round(2), text_auto='.2f' if show_text else False,
+        color_continuous_scale=theme.DIVERGING, zmin=-1, zmax=1, aspect='auto'
     )
-    
-    fig_corr.update_traces(hovertemplate="<b>Asset 1:</b> %{x}<br><b>Asset 2:</b> %{y}<br><b>Correlation:</b> %{z:.2f}<extra></extra>")
-    
+    fig_corr.update_traces(xgap=2, ygap=2,
+                           hovertemplate="<b>%{x}</b> × <b>%{y}</b><br>Correlation: %{z:.2f}<extra></extra>")
     fig_corr.update_layout(
-      #  title_x=0.5,
-        title=dict(text="Correlation Matrix", x=0.5, font=dict(size=20, weight='bold')),
-        height=matrix_height,
-        margin=dict(l=left_margin, r=15, t=70, b=bottom_margin),
-        xaxis=dict(tickmode='linear', dtick=1, tickfont=dict(size=11)),
-        yaxis=dict(tickmode='linear', dtick=1, tickfont=dict(size=11)),
-        coloraxis_colorbar=dict(thickness=25, lenmode="pixels", len=400, title="Correlation")
+        xaxis=dict(tickmode='linear', dtick=1, tickfont=dict(size=11), showline=False, showgrid=False, title=None),
+        yaxis=dict(tickmode='linear', dtick=1, tickfont=dict(size=11), showgrid=False, title=None, autorange='reversed'),
+        coloraxis_colorbar=dict(len=0.8, title=dict(text="Correlation", side="right")),
+        margin=dict(l=8, r=8, t=8, b=8)
     )
-    
-    corr_div = fig_corr.to_html(full_html=False, include_plotlyjs=False, config={'responsive': True})
-    del fig_corr
-    
+    corr_card = theme.chart_card(theme.style_figure(fig_corr, matrix_height), "Correlation matrix", wide=wide_matrix,
+                                 note="Blue: assets move in opposite directions, red: together, grey: unrelated.")
+
     fig_scatter = px.scatter(
-        summary_df, x='Annualized Volatility', y='Annualized Return', 
-        text='Asset', color='Sharpe Ratio', size_max=15,
-        title="Risk vs. Return", template=CHART_TEMPLATE
+        summary_df, x='Annualized Volatility', y='Annualized Return',
+        text='Asset' if show_text else None, color='Sharpe Ratio', hover_name='Asset',
+        color_continuous_scale=theme.SEQUENTIAL[1:]          # the lightest step would vanish on the surface
     )
-    fig_scatter.update_traces(textposition='top center')
-    fig_scatter.update_layout(title=dict(text="Risk vs. Return", x=0.5, font=dict(size=20, weight='bold')), xaxis=dict(tickformat=".2%"), yaxis=dict(tickformat=".2%"), height=550)
-    scatter_div = fig_scatter.to_html(full_html=False, include_plotlyjs=False, config={'responsive': True})
-    del fig_scatter
+    fig_scatter.update_traces(
+        marker=dict(size=11, line=dict(width=2, color=theme.INK['light']['surface'])), textposition='top center',
+        cliponaxis=False,
+        hovertemplate=("<b>%{hovertext}</b><br>Return %{y:.2%} · Volatility %{x:.2%}<br>"
+                       "Sharpe %{marker.color:.2f}<extra></extra>"))
+
+    def padded(values):          # axis range with room for the point labels
+        low, high = float(np.nanmin(values)), float(np.nanmax(values))
+        pad = 0.1 * (high - low) if high > low else max(0.01, 0.1 * abs(high))
+        return [low - pad, high + pad]
+
+    fig_scatter.update_layout(
+        xaxis=dict(tickformat=".1%", title="Annualized volatility", showgrid=True,
+                   range=padded(summary_df['Annualized Volatility'])),
+        yaxis=dict(tickformat=".1%", title="Annualized return", range=padded(summary_df['Annualized Return'])),
+        coloraxis_colorbar=dict(title=dict(text="Sharpe", side="right")))
+    scatter_card = theme.chart_card(theme.style_figure(fig_scatter, 500), "Risk vs. return", wide=False,
+                                    note="Colour: Sharpe ratio, the return per unit of risk (scale on the right).")
 
     flat_returns = returns_df.values.flatten()
     flat_returns = flat_returns[~np.isnan(flat_returns)]
-    
-    fig_dist = px.histogram(
-        x=flat_returns, nbins=100, 
-        title="Daily Return Distribution", 
-        template=CHART_TEMPLATE,
-        labels={'x': 'Daily Return', 'y': 'Frequency'}
-    )
-    fig_dist.update_layout(title=dict(text="Daily Return Distribution", x=0.5, font=dict(size=20, weight='bold')), xaxis=dict(tickformat=".2%"), height=550, showlegend=False)
-    fig_dist.update_traces(marker_color='#3498DB', opacity=0.75)
-    dist_div = fig_dist.to_html(full_html=False, include_plotlyjs=False, config={'responsive': True})
-    del fig_dist
-    
-    return corr_div, scatter_div, dist_div
+
+    fig_dist = go.Figure(go.Histogram(
+        x=flat_returns, nbinsx=100, marker_color=theme.SERIES[0],
+        hovertemplate="Daily return %{x}<br>Days: %{y}<extra></extra>"))
+    fig_dist.update_layout(bargap=0.08, showlegend=False,
+                           xaxis=dict(tickformat=".1%", title="Daily return"), yaxis=dict(title="Frequency"))
+    dist_card = theme.chart_card(theme.style_figure(fig_dist, 500), "Daily return distribution", wide=False,
+                                 note="All daily returns of the tab's assets, pooled.")
+
+    return corr_card, scatter_card, dist_card
 
 
 def build_master_dashboard(tabs_data, kpi_data, out_path: Path):
-    html_divs = ""
-    buttons = ""
-    
-    for i, (tab_id, content) in enumerate(tabs_data.items()):
-        display_style = "block" if i == 0 else "none"
-        active_class = "active" if i == 0 else ""
-        
-        buttons += f'<button class="tablinks {active_class}" onclick="openTab(event, \'{tab_id}\')">{tab_id}</button>\n'
-        
-        tab_content = f"""
-        <div class="chart-grid">
-            <div class="chart-box {content['matrix_css']}">{content['corr']}</div>
-            <div class="chart-box {content['scatter_css']}">{content['scatter']}</div>
-            <div class="chart-box {content['scatter_css']}">{content['dist']}</div>
-        </div>
-        {content['table']}
-        """
-        html_divs += f'<div id="{tab_id}" class="tabcontent" style="display:{display_style};">{tab_content}</div>\n'
-
-    master_html = f"""
-    <!DOCTYPE html>
-    <html>
-    <head>
-        <title>Portfolio Risk Master Dashboard</title>
-        <script src="https://cdn.plot.ly/plotly-{get_plotlyjs_version()}.min.js"></script>
-        <link rel="stylesheet" type="text/css" href="https://cdn.datatables.net/1.13.6/css/jquery.dataTables.min.css">
-        <script src="https://code.jquery.com/jquery-3.7.0.min.js"></script>
-        <script src="https://cdn.datatables.net/1.13.6/js/jquery.dataTables.min.js"></script>
-        
-        <style>
-            :root {{ --bg-color: #f4f6f9; --card-bg: #ffffff; --text-color: #2C3E50; --table-alt: #F8F9F9; }}
-            body.dark-mode {{ --bg-color: #1a1a1a; --card-bg: #2d2d2d; --text-color: #ffffff; --table-alt: #383838; }}
-            
-            body {{ font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; padding: 20px; background: var(--bg-color); color: var(--text-color); margin: 0; transition: background 0.2s, color 0.2s; }}
-            
-            .header-container {{ text-align: center; margin-bottom: 30px; position: relative; }}
-            .header-title {{ margin: 0 0 20px 0; font-size: 32px; color: var(--text-color); font-weight: 700; }}
-            
-            #theme-toggle {{ position: absolute; top: 0; right: 0; cursor: pointer; padding: 8px 16px; border-radius: 6px; border: 1px solid #ccc; background: var(--card-bg); color: var(--text-color); font-weight: bold; }}
-            
-            .kpi-container {{ display: flex; justify-content: center; flex-wrap: wrap; gap: 20px; }}
-            /* MODIFIED: Added informative title attributes to the asset risk benchmark flash cards */
-            .kpi-card {{ background: var(--card-bg); padding: 20px 30px; border-radius: 10px; border: 1px solid #e0e0e0; text-align: center; min-width: 200px; box-shadow: 0 4px 6px rgba(0,0,0,0.05); }}
-            .kpi-card h3 {{ margin: 0; font-size: 13px; color: #7f8c8d; text-transform: uppercase; letter-spacing: 1px; }}
-            .kpi-card p {{ margin: 10px 0 0; font-size: 24px; font-weight: bold; color: var(--text-color); }}
-            
-            .tab {{ display: flex; justify-content: center; flex-wrap: wrap; background: var(--card-bg); padding: 10px; border-radius: 8px 8px 0 0; border: 1px solid #ccc; gap: 5px; }}
-            .tab button {{ padding: 12px 24px; cursor: pointer; border: none; background: none; font-weight: bold; color: #566573; font-size: 15px; transition: 0.2s; border-bottom: 3px solid transparent; }}
-            .tab button:hover {{ color: #2C3E50; background: #f0f3f4; border-radius: 4px; }}
-            .tab button.active {{ background: #3498DB; color: white; border-radius: 4px; border-bottom: 3px solid #2980B9; }}
-            
-            .tabcontent {{ background: var(--card-bg); padding: 20px; border: 1px solid #ccc; border-top: none; border-radius: 0 0 8px 8px; }}
-            
-            .chart-grid {{ display: flex; flex-wrap: wrap; gap: 20px; justify-content: center; margin-bottom: 20px; align-items: stretch; }}
-            .chart-box {{ background: var(--card-bg); border-radius: 8px; border: 1px solid #eee; overflow: hidden; padding: 10px; box-shadow: 0 2px 4px rgba(0,0,0,0.02); }}
-            .chart-box > div {{ width: 100% !important; height: 100% !important; }}
-            .chart-box .js-plotly-plot {{ width: 100% !important; height: 100% !important; }}
-            
-            .full-width {{ flex: 1 1 100%; }}
-            .half-width {{ flex: 1 1 48%; min-width: 500px; }}
-            
-            .custom-table {{ width: 100% !important; border-collapse: collapse !important; color: #2C3E50; margin-top: 20px; }}
-            .custom-table th {{ background-color: #2C3E50 !important; color: white !important; padding: 12px !important; text-align: left; }}
-            .custom-table td {{ padding: 10px !important; border-bottom: 1px solid #EAECEE !important; }}
-            .custom-table tbody tr:nth-child(even) {{ background-color: var(--table-alt) !important; }}
-            .custom-table tbody tr:hover td {{ background-color: #3498DB !important; color: white !important; cursor: pointer; }}
-            .dataTables_wrapper {{ color: var(--text-color) !important; }}
-        </style>
-    </head>
-    <body>
-        <div class="header-container">
-            <button id="theme-toggle" onclick="toggleTheme()">Toggle Dark Mode</button>
-            <h2 class="header-title">Portfolio Risk Analytics</h2>
-            
-            <div class="kpi-container">
-                <div class="kpi-card" title="Measures the dispersion of portfolio returns around the mean (historical volatility brackets:\n<10% Low Risk\n10-20% Moderate\n20-30% High\n>30% Very High)">
-                    <h3>Portfolio Volatility</h3>
-                    <p>{kpi_data['vol']:.2%}</p>
-                </div>
-                <div class="kpi-card" title="Excess return per unit of volatility relative to a risk-free rate.\nInterpretation Scale:\n<1.0: Sub-par / Weak return-to-risk\n1.0-1.99: Good / Balanced\n2.0-2.99: Very Good / Highly efficient\n>=3.0: Excellent / Outstanding">
-                    <h3>Sharpe Ratio</h3>
-                    <p>{kpi_data['sharpe']:.2f}</p>
-                </div>
-                <div class="kpi-card" title="Worst historical peak-to-trough drop"><h3>Max Drawdown</h3><p style="color:#e74c3c;">{kpi_data['mdd']:.2%}</p></div>
-                <div class="kpi-card" title="Maximum expected daily loss (95% confidence)"><h3>Daily VaR (95%)</h3><p style="color:#e74c3c;">{kpi_data['var']:.2%}</p></div>
-            </div>
-        </div>
-        
-        <div class="tab">{buttons}</div>
-        {html_divs}
-    
-        <script>
-            $(document).ready(function() {{ 
-                $('.custom-table').DataTable({{ "pageLength": 15 }});
-                setTimeout(function() {{
-                    window.dispatchEvent(new Event('resize'));
-                }}, 200);
-            }});
-            
-            function toggleTheme() {{ 
-                var body = document.body;
-                body.classList.toggle('dark-mode'); 
-                if (body.classList.contains('dark-mode')) {{
-                    $('.custom-table td').css('color', '#ffffff');
-                    $('.chart-box').css('border-color', '#444');
-                }} else {{
-                    $('.custom-table td').css('color', '#2C3E50');
-                    $('.chart-box').css('border-color', '#eee');
-                }}
-            }}
-            
-            function openTab(evt, tabName) {{
-                document.querySelectorAll('.tabcontent').forEach(el => el.style.display = 'none');
-                document.querySelectorAll('.tablinks').forEach(el => el.className = el.className.replace(" active", ""));
-                document.getElementById(tabName).style.display = 'block';
-                evt.currentTarget.className += " active";
-                window.dispatchEvent(new Event('resize')); 
-            }}
-        </script>
-    </body>
-    </html>
-    """
-    
+    """Writes the risk dashboard: KPI cards for the whole portfolio and one tab per asset class."""
+    tabs = [(tab_id, content['corr'] + content['scatter'] + content['dist'] + content['table'])
+            for tab_id, content in tabs_data.items()]
+    kpis = [
+        {'label': 'Portfolio volatility', 'value': f"{kpi_data['vol']:.2%}",
+         'hint': "Measures the dispersion of portfolio returns around the mean (historical volatility brackets:\n"
+                 "<10% Low Risk\n10-20% Moderate\n20-30% High\n>30% Very High)"},
+        {'label': 'Sharpe ratio', 'value': f"{kpi_data['sharpe']:.2f}",
+         'hint': "Excess return per unit of volatility relative to a risk-free rate.\nInterpretation Scale:\n"
+                 "<1.0: Sub-par / Weak return-to-risk\n1.0-1.99: Good / Balanced\n2.0-2.99: Very Good / Highly efficient\n"
+                 ">=3.0: Excellent / Outstanding"},
+        {'label': 'Max drawdown', 'value': f"{kpi_data['mdd']:.2%}", 'hint': "Worst historical peak-to-trough drop"},
+        {'label': 'Daily VaR (95%)', 'value': f"{kpi_data['var']:.2%}",
+         'hint': "Maximum expected daily loss (95% confidence)"},
+    ]
+    subtitle = (f"Updated {datetime.now():%Y-%m-%d %H:%M} · today's portfolio weights applied to past returns · "
+                "risk-free rate 0%")
     with open(out_path, "w", encoding="utf-8") as f:
-        f.write(master_html)
+        f.write(theme.render_page("Portfolio Risk Analytics", kpis, tabs, subtitle=subtitle))
 
 
 # ==========================================

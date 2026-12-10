@@ -430,9 +430,8 @@ def match_fifo(df, issues):
                 'Last Bought Date': last_buy_date,
                 'Current Quantity': remaining_qty,
                 'Initial Purchase Price': buys['price'].iloc[-1] if not buys.empty else fifo_queue[0]['price'],
-                'Annual_Return_Rate': fifo_queue[0]['annual_return'],
-                'Local_FX_Rate': fifo_queue[0]['local_fx_rate'],
                 'Total Cost Basis Value': sum(lot['qty'] * lot['price'] for lot in fifo_queue),
+                'Lots': fifo_queue,          # open lots, for valuing hand-entered assets lot by lot
             })
     return raw_active, closed_log, yearly, pnl
 
@@ -453,10 +452,9 @@ def consolidate_positions(raw_active):
             'Current Quantity': total_qty,
             'Average Buy Price (EUR)': total_cost / total_qty if total_qty > 0 else group['Initial Purchase Price'].iloc[0],
             'Native_Fallback_Price': group['Initial Purchase Price'].iloc[0],
-            'Annual_Return_Rate': group['Annual_Return_Rate'].iloc[0],
-            'Local_FX_Rate': group['Local_FX_Rate'].iloc[0],
             'Is_Manual': bool(group['Is_Manual'].any()),
             'Platforms': ", ".join(sorted(group['Broker'].unique())),
+            'Lots': [lot for lots in group['Lots'] for lot in lots],
         })
     return consolidated
 
@@ -480,9 +478,10 @@ def load_metadata_fixes():
 
 def value_manual_asset(asset):
     """Price of an asset entered by hand in the manual file: real estate and bonds grow at their
-    annual return since the last purchase (in the local currency when a local FX rate was given,
-    converted to EUR at today's rate); physical gold and silver follow the world price per gram,
-    adjusted for purity and local price level (GOLD_PURITY_KARAT, METAL_PRICE_FACTOR in .env).
+    annual return, each purchase (row) from its own date at its own rate - in the local currency
+    when the row has a local FX rate, converted to EUR at today's rate; physical gold and silver
+    follow the world price per gram, adjusted for purity and local price level (GOLD_PURITY_KARAT,
+    METAL_PRICE_FACTOR in .env).
     None for anything else, which is then valued like any listed asset."""
     name_lower = asset['Security Name'].lower()
     isin_upper = str(asset['ISIN']).upper().strip()
@@ -490,21 +489,21 @@ def value_manual_asset(asset):
     is_bond = "bond" in name_lower or isin_upper in ["BONDS", "BOND"]
 
     if is_real_estate or is_bond:
-        days_held = 0
-        if asset['Last Bought Date'] != 'Unknown':
-            days_held = max((datetime.now() - datetime.strptime(asset['Last Bought Date'], '%Y-%m-%d')).days, 0)
-        growth = (1 + asset['Annual_Return_Rate'] / 100.0) ** (days_held / 365.25)
-        fx_rate = asset['Local_FX_Rate']
-        if fx_rate > 0:
-            price = asset['Average Buy Price (EUR)'] * fx_rate * growth * get_live_fx_rate(LOCAL_CURRENCY, "EUR")
-            currency = LOCAL_CURRENCY
-        else:
-            price = asset['Average Buy Price (EUR)'] * growth
-            currency = "EUR"
-        return {'price': price, 'currency': currency,
+        value_local, value_eur = 0.0, 0.0
+        for lot in asset['Lots']:
+            years = max((datetime.now() - lot['date']).days, 0) / 365.25
+            value = lot['qty'] * lot['price'] * (1 + lot['annual_return'] / 100.0) ** years
+            if lot['local_fx_rate'] > 0:      # bought in the local currency: grows there
+                value_local += value * lot['local_fx_rate']
+            else:
+                value_eur += value
+        in_local = value_local > 0
+        if in_local:
+            value_eur += value_local * get_live_fx_rate(LOCAL_CURRENCY, "EUR")
+        return {'price': value_eur / asset['Current Quantity'], 'currency': LOCAL_CURRENCY if in_local else "EUR",
                 'sector': 'Real Estate' if is_real_estate else 'Fixed Income',
                 'industry': 'Property' if is_real_estate else 'Bonds',
-                'country': LOCAL_COUNTRY if fx_rate > 0 else 'Unknown'}
+                'country': LOCAL_COUNTRY if in_local else 'Unknown'}
 
     if isin_upper in ["GC=F", "SI=F"] or "physical gold" in name_lower or "physical silver" in name_lower:
         is_gold = "gold" in name_lower or isin_upper == "GC=F"

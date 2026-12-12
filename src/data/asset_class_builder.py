@@ -2,6 +2,8 @@ import pandas as pd
 from pathlib import Path
 import logging
 
+from src.config import MIN_HISTORY_YEARS
+
 # Set up logging
 logging.basicConfig(level=logging.INFO, format='%(levelname)s: %(message)s')
 
@@ -10,11 +12,16 @@ def consolidate_portfolio_data(
     mapper_path: Path, 
     market_data_dir: Path, 
     output_dir: Path,
-    price_column: str = 'Adj Close'
+    price_column: str = 'Adj Close',
+    min_history_years: float = MIN_HISTORY_YEARS
 ):
     """
     Automated data builder: Maps tickers and asset classes directly from the mapper file,
     extracts the specified price column, and aligns dates across all assets.
+
+    Assets with less than `min_history_years` of prices are left out (listed in a warning): all
+    assets are trimmed to their common date range, so one young asset would shorten the history of
+    every other asset. They still appear in the dashboards, but not in notebooks 04-10.
     """
     logging.info("Loading positions and mapper files...")
     positions = pd.read_csv(positions_path)
@@ -57,15 +64,26 @@ def consolidate_portfolio_data(
         else:
             logging.warning(f"Market data missing for {identifier}. Expected at {file_path}")
 
+    # 4. Leave out assets with too short a history for prediction and optimization
+    cutoff = pd.Timestamp.today().normalize() - pd.DateOffset(years=min_history_years)
+    for identifier, prices in list(all_asset_data.items()):
+        first_date = prices.first_valid_index()
+        if first_date is None or first_date > cutoff:
+            since = f"since {first_date:%Y-%m-%d}" if first_date is not None else "none"
+            logging.warning(f"-> {identifier}: prices {since}, less than {min_history_years} years - "
+                            "left out of the asset-class files (it stays in the dashboards)")
+            del all_asset_data[identifier]
+
     if not all_asset_data:
         logging.error("No market data found. Exiting.")
         return
 
-    # 4. Find the Lowest Common Timeframe (Inner Join)
+    # 5. Find the Lowest Common Timeframe (Inner Join)
     global_consolidated_df = pd.concat(all_asset_data.values(), axis=1, join='inner')
-    logging.info(f"Global dataset trimmed to {len(global_consolidated_df)} overlapping trading days.")
+    logging.info(f"Global dataset trimmed to {len(global_consolidated_df)} overlapping trading days "
+                 f"(from {global_consolidated_df.index.min():%Y-%m-%d}).")
 
-    # 5. Save separated datasets per Asset Class
+    # 6. Save separated datasets per Asset Class
     output_dir.mkdir(parents=True, exist_ok=True)
     
     for asset_class, group in positions.groupby('Asset Class'):

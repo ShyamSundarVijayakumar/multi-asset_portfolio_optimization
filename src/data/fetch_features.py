@@ -3,6 +3,11 @@ Downloads Yahoo Finance features for all tradable assets.
 Converts all USD financial values to EUR automatically.
 ALIGNS TO DAILY BUSINESS CALENDAR: Uses Stocks as a reference calendar.
 Smashes weekend/holiday crypto data into the next valid business day (Monday).
+
+The feature file is updated incrementally and always matches the asset-class files of notebook 03:
+a ticker that is new there, or whose history in the feature file is shorter, is downloaded from the
+start of those files; a ticker no longer in them (sold, taken out of the ticker mapper, or with
+less than MIN_HISTORY_YEARS of prices) is dropped.
 """
 
 from __future__ import annotations
@@ -47,6 +52,11 @@ def update_and_load_eurusd() -> pd.Series:
    """EURUSD rates (index 'Date', name 'EURUSD') from the central FX file, updated to today."""
    return update_central_fx_file(MARKET_DATA_DIR).rename_axis("Date").rename("EURUSD")
 
+def get_history_start() -> pd.Timestamp:
+    """First date of the asset-class files: where the history of a ticker starts."""
+    return min(pd.to_datetime(pd.read_csv(file, usecols=[0]).iloc[:, 0]).min()
+               for file in ASSET_CLASS_FILES.values())
+
 def get_incremental_dates() -> tuple[pd.Timestamp, pd.Timestamp, pd.DataFrame]:
     today = pd.Timestamp.today().normalize()
     
@@ -58,11 +68,15 @@ def get_incremental_dates() -> tuple[pd.Timestamp, pd.Timestamp, pd.DataFrame]:
         start_date = last_date - pd.Timedelta(days=14)
         return start_date, today, existing_df
     else:
-        starts = []
-        for file in ASSET_CLASS_FILES.values():
-            df = pd.read_csv(file)
-            starts.append(pd.to_datetime(df.iloc[:, 0]).min())
-        return min(starts), today, pd.DataFrame()
+        return get_history_start(), today, pd.DataFrame()
+
+def get_complete_tickers(existing_df: pd.DataFrame, history_start: pd.Timestamp) -> set:
+    """Tickers whose history in the feature file reaches back to history_start (a week's slack for
+    holidays and weekend alignment); only these are updated incrementally."""
+    if existing_df.empty:
+        return set()
+    first_dates = existing_df.groupby("Ticker")["Date"].min()
+    return set(first_dates[first_dates <= history_start + pd.Timedelta(days=7)].index)
 
 # =============================================================================
 # Download & Cleaning Helpers
@@ -107,14 +121,18 @@ def clean_and_convert(df: pd.DataFrame, ticker: str, asset_class: str, fx_series
     df["Data_Source"] = "YahooFinance"
     return df
 
-def download_all_features(start_date: pd.Timestamp, end_date: pd.Timestamp) -> pd.DataFrame:
-    if start_date >= end_date: return pd.DataFrame()
-
+def download_all_features(start_date: pd.Timestamp, end_date: pd.Timestamp,
+                          history_start: pd.Timestamp = None, complete_tickers: set = frozenset()) -> pd.DataFrame:
+    """Downloads every ticker of the asset-class files: tickers in complete_tickers from start_date
+    (incremental update), all others (new, or with a shorter history in the feature file) from history_start."""
     fx_series = update_and_load_eurusd()
     tickers_df = get_tickers()
     all_data = []
 
+    full_history = [t for t in tickers_df["Ticker"] if t not in complete_tickers and history_start is not None]
     logger.info(f"Downloading incrementally from {start_date.date()} to {end_date.date()}")
+    if full_history:
+        logger.info(f"Full history from {history_start.date()} for: {full_history}")
 
     for _, row in tickers_df.iterrows():
         ticker = row["Ticker"]
@@ -122,7 +140,10 @@ def download_all_features(start_date: pd.Timestamp, end_date: pd.Timestamp) -> p
 
         if asset_class == "ETF" and ticker in SYNTHETIC_ETFS: continue
 
-        data = yf.download(ticker, start=start_date.strftime("%Y-%m-%d"), end=(end_date + pd.Timedelta(days=1)).strftime("%Y-%m-%d"), progress=False, actions=True)
+        ticker_start = history_start if ticker in full_history else start_date
+        if ticker_start >= end_date: continue
+
+        data = yf.download(ticker, start=ticker_start.strftime("%Y-%m-%d"), end=(end_date + pd.Timedelta(days=1)).strftime("%Y-%m-%d"), progress=False, actions=True)
         if not data.empty:
             data.reset_index(inplace=True)
             df = flatten_columns(data)
@@ -269,10 +290,15 @@ def fetch_yfinance_features() -> pd.DataFrame:
     logger.info("=" * 70)
     
     start_date, end_date, existing_df = get_incremental_dates()
+    history_start = get_history_start()
+    complete_tickers = get_complete_tickers(existing_df, history_start)
+    # a ticker that needs its full history starts where the others start in the feature file
+    full_start = min(existing_df["Date"].min(), history_start) if not existing_df.empty else history_start
     
     # Download raw unaligned data
-    new_data = download_all_features(start_date, end_date)
-    new_data.dropna(subset=["Open", "High", "Low", "Close"], how="all", inplace=True)
+    new_data = download_all_features(start_date, end_date, full_start, complete_tickers)
+    if not new_data.empty:
+        new_data.dropna(subset=["Open", "High", "Low", "Close"], how="all", inplace=True)
     synth_data = append_synthetic_etfs(start_date)
     new_data = pd.concat([new_data, synth_data], ignore_index=True) if not synth_data.empty else new_data
 
@@ -297,11 +323,21 @@ def fetch_yfinance_features() -> pd.DataFrame:
                 if col in final_df.columns:
                     final_df.loc[non_corporate_mask, col] = pd.NA
 
+    else:
+        final_df = existing_df
+
+    # keep only the tickers of the asset-class files: sold, unmapped or too young assets leave notebooks 04-10
+    current_tickers = set(get_tickers()["Ticker"])
+    dropped = sorted(set(final_df["Ticker"]) - current_tickers) if not final_df.empty else []
+    if dropped:
+        logger.info(f"Dropped tickers that are no longer in the asset-class files: {dropped}")
+        final_df = final_df[final_df["Ticker"].isin(current_tickers)].reset_index(drop=True)
+
+    if not new_data.empty or dropped:
         final_df.to_parquet(FEATURE_FILE, index=False)
       #  final_df.to_csv(FEATURE_DIR / "yfinance_raw_features.csv", index=False)
         logger.info(f"Saved {len(final_df):,} cleanly aligned daily records to : {FEATURE_FILE}")
     else:
-        final_df = existing_df
         logger.info("No new data downloaded. Existing file is up to date.")
 
     logger.info("=" * 70)

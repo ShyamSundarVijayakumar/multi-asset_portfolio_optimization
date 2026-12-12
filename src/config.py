@@ -62,6 +62,15 @@ LOCAL_FX_COLUMN = f"eur{LOCAL_CURRENCY.lower()}_rate"
 CASH_INTEREST_RATE = 3.5
 
 # =============================================================================
+# Prediction & Optimization Universe
+# =============================================================================
+
+# Assets with fewer years of prices are left out of the asset-class files (notebook 03) and so out of
+# notebooks 04-10; they still appear in the dashboards. All assets are trimmed to their common date
+# range, so a young asset (e.g. a recent IPO or spin-off) would otherwise shorten every asset's history.
+MIN_HISTORY_YEARS = 4
+
+# =============================================================================
 # Yahoo Finance
 # =============================================================================
 

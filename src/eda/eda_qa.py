@@ -3,6 +3,8 @@ Contains functions to perform data quality assurance, missing value analysis,
 and redundancy checks on the master feature dataset.
 """
 
+from itertools import combinations
+
 import pandas as pd
 import numpy as np
 
@@ -75,9 +77,11 @@ def check_logical_bounds(df: pd.DataFrame) -> pd.DataFrame:
         
     return pd.DataFrame(errors)
 
-def find_redundant_features(df: pd.DataFrame, corr_threshold: float = 0.90) -> pd.DataFrame:
+def find_redundant_features(df: pd.DataFrame, corr_threshold: float = 0.90) -> tuple:
     """
     Finds zero-variance features and highly correlated feature pairs using Spearman.
+    Returns (zero-variance feature names, pairs above the threshold); the pairs table
+    keeps its columns when no pair is found.
     """
     # 1. Zero Variance Features
     numeric_df = df.select_dtypes(include=[np.number])
@@ -104,9 +108,47 @@ def find_redundant_features(df: pd.DataFrame, corr_threshold: float = 0.90) -> p
                 "Correlation": round(upper.loc[correlated_col, col], 4)
             })
             
-    high_corr_df = pd.DataFrame(high_corr_pairs).sort_values(by="Correlation", ascending=False)
+    high_corr_df = (pd.DataFrame(high_corr_pairs, columns=["Feature_1", "Feature_2", "Correlation"])
+                    .sort_values(by="Correlation", ascending=False)
+                    .reset_index(drop=True))
     
     return zero_var_cols, high_corr_df
+
+def select_redundant_features(df: pd.DataFrame, features: list, corr_threshold: float = 0.90, keep: list = ()) -> list:
+    """
+    Chooses which features to drop so that no remaining pair has a Spearman |rho|
+    above corr_threshold, dropping as few as possible (an exact search, not a
+    greedy one). Features in `keep` are never dropped. When several choices drop
+    the same number, the one that drops the most redundant features (highest
+    mean |rho| to all others) wins. Returns the features to drop, in the order
+    of `features`; recomputed from the data on every call.
+    """
+    cols = [f for f in features if f in df.columns]
+    return _fewest_to_drop(df[cols].corr(method="spearman").abs(), corr_threshold, keep)
+
+
+def _fewest_to_drop(corr: pd.DataFrame, corr_threshold: float, keep) -> list:
+    """The exact search behind select_redundant_features, on a matrix of absolute correlations."""
+    cols = list(corr.columns)
+    pairs = [(a, b) for i, a in enumerate(cols) for b in cols[i + 1:] if corr.loc[a, b] > corr_threshold]
+
+    keep = set(keep)
+    blocked = [(a, b) for a, b in pairs if a in keep and b in keep]
+    for a, b in blocked:
+        print(f"Warning: {a} and {b} are both kept although |rho| = {corr.loc[a, b]:.4f} > {corr_threshold}")
+    pairs = [p for p in pairs if p not in blocked]
+    if not pairs:
+        return []
+
+    candidates = [f for f in cols if f not in keep and any(f in p for p in pairs)]
+    redundancy = (corr.sum() - 1) / max(len(cols) - 1, 1)     # mean |rho| to the other features
+    for size in range(1, len(candidates) + 1):
+        covers = [set(c) for c in combinations(candidates, size) if all(a in c or b in c for a, b in pairs)]
+        if covers:
+            best = max(covers, key=lambda c: sum(redundancy[f] for f in c))
+            return [f for f in cols if f in best]
+    return candidates
+
 
 def compare_feature_distributions_by_class(df: pd.DataFrame, features: list) -> pd.DataFrame:
     """

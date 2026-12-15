@@ -1,7 +1,8 @@
-"""The five approaches' inputs and target weights at one rebalance date (notebook 10).
+"""The approaches' inputs and target weights at one rebalance date (notebook 10).
 
-Every approach uses the same constraints, the same shrunk correlation R and the same
-exact solver; only the expected returns and the volatilities differ:
+The five model approaches use the same constraints, the same shrunk correlation R and the same
+exact solver; only the expected returns and the volatilities differ. Your current portfolio runs
+alongside them as a reference:
 
     approach                        expected returns      volatilities   weights
     Pipeline                        notebook 07 prior     predicted      max Sharpe
@@ -10,7 +11,14 @@ exact solver; only the expected returns and the volatilities differ:
     Historical min-variance         -                     historical     min variance
     Equal weight                    -                     -              fixed weights as given,
                                                                          the rest split equally
-Only data up to the rebalance date is used.
+    Current portfolio (reference)   -                     -              the mix that grows into
+                                                                         today's weights if held
+                                                                         (drift_adjusted)
+The model approaches use only data up to the rebalance date. The current portfolio is a reference
+and never a candidate: today's weights are known only at the end of the test period, so placing
+them on a past date would use information from after that date (look-ahead). drift_adjusted traces
+them back by the price moves in between; the assets held today still come from the end of the
+period, so the reference keeps some look-ahead and is read as orientation, not as evidence.
 """
 import numpy as np
 import pandas as pd
@@ -20,8 +28,23 @@ from src.optimization.exact_frontier import efficient_frontier, max_sharpe, max_
 from src.optimization.portfolio import build_spec, equal_weight
 from src.risk.covariance import align_returns, build_covariance, embed_synthetic, shrunk_correlation
 
-APPROACHES = ["Pipeline", "Prior + historical covariance", "Historical mean-variance",
-              "Historical min-variance", "Equal weight"]
+MODEL_APPROACHES = ["Pipeline", "Prior + historical covariance", "Historical mean-variance",
+                    "Historical min-variance", "Equal weight"]
+CURRENT = "Current portfolio"                         # the reference: shown everywhere, never a candidate
+APPROACHES = MODEL_APPROACHES + [CURRENT]
+
+
+def drift_adjusted(weights, prices, date, fixed):
+    """The weights on `date` that grow into `weights` by the last date of `prices` if held
+    untouched: each traded asset's weight divided by its growth from `date` to that last date,
+    rescaled to the share the fixed assets leave. Fixed assets (RealEstate) keep their weight,
+    as in every approach. This traces today's weights back without the look-ahead that price
+    moves would otherwise carry into the past."""
+    traded = ~weights.index.isin(list(fixed))
+    held = weights[traded] / (prices.iloc[-1] / prices.loc[date])[weights.index[traded]]
+    out = weights.copy()
+    out[traded] = held / held.sum() * weights[traded].sum()
+    return out
 
 
 def predictions_asof(oos_preds, target, date, tickers, max_age_days=7):

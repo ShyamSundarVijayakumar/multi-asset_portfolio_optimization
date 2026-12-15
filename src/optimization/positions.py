@@ -1,7 +1,8 @@
 """Current holdings from Consolidated_Portfolio_Positions.csv (PROCESSED_DIR).
 
-Used for the RealEstate weight in notebook 09 and the portfolio value in notebook 10,
-so both follow the real portfolio automatically when the file is updated.
+Used for the RealEstate weight in notebook 09, and for the portfolio value and the weights of
+the "Current portfolio" in notebook 10, so they follow the real portfolio automatically when
+the file is updated.
 """
 import pandas as pd
 
@@ -48,3 +49,43 @@ def pnl_gap(pos):
     quantity and price columns are read as intended."""
     implied = pos["Current Quantity"] * (pos["Current Price (EUR)"] - pos["Average Buy Price (EUR)"])
     return float((implied - pos["Unrealized PnL (EUR)"]).abs().max())
+
+
+def current_weights(pos, mapper, classes, fixed_class_weights, cash_class="Bond"):
+    """Today's weight of every pipeline ticker in the current holdings (the "Current portfolio"
+    of notebook 10), linked as in the risk dashboard: a position whose ISIN the ticker mapper
+    links to a pipeline ticker counts for that ticker; uninvested broker cash (ISIN cash_...)
+    and bonds entered by hand (ISIN bonds_...) count for `cash_class`, the cash series (split
+    equally if it has several tickers); real estate keeps the fixed class weight that every
+    approach uses. Positions the pipeline does not model (not in the mapper, or a ticker without
+    enough history) are left out and the other weights are scaled up to fill their place.
+
+    Returns the weights (Series in the order of `classes`, summing to 1) and the left-out
+    positions with their share of the total value (largest first)."""
+    ticker_col = "yfinance_tickters" if "yfinance_tickters" in mapper.columns else "yfinance_tickers"
+    isin = pos["ISIN"].astype(str).str.strip()
+    ticker = isin.map(mapper.drop_duplicates("ISIN").set_index("ISIN")[ticker_col])
+    fixed = classes.index[classes.isin(list(fixed_class_weights))]
+    real_estate = is_real_estate(pos)
+    modelled = ticker.isin(classes.index.difference(fixed)) & ~real_estate
+    label = isin.str.lower()
+    cash = ~modelled & ~real_estate & (label.str.startswith("cash") | label.str.contains("bonds"))
+    cash_tickers = classes.index[classes == cash_class]
+    assert not cash.any() or len(cash_tickers), f"cash or bonds are held, but no ticker is in class {cash_class}"
+
+    value = pos["Value_EUR"]
+    held = pd.concat([value[modelled].groupby(ticker[modelled]).sum(),
+                      pd.Series(value[cash].sum() / max(len(cash_tickers), 1), index=cash_tickers)])
+    held = held.groupby(level=0).sum().reindex(classes.index, fill_value=0.0)
+    assert held.sum() > 0, "no current position links to a pipeline ticker"
+
+    fixed_w = pd.Series(0.0, index=classes.index)
+    for cls, w in fixed_class_weights.items():
+        members = classes.index[classes == cls]
+        fixed_w[members] = w / len(members)
+    weights = held / held.sum() * (1.0 - fixed_w.sum()) + fixed_w
+    assert (weights >= 0).all() and abs(weights.sum() - 1.0) < 1e-9, "current weights must be >= 0 and sum to 1"
+
+    out = ~(modelled | cash | real_estate)
+    left_out = pos.loc[out, ["ISIN", "Security Name"]].assign(Share=value[out] / portfolio_value(pos))
+    return weights, left_out.sort_values("Share", ascending=False).reset_index(drop=True)

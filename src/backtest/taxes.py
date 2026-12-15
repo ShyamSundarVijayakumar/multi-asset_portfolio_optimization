@@ -138,16 +138,32 @@ def load_tax_classification(path, classes):
     return category
 
 
+def offset_losses(stock, other):
+    """Loss offsetting of one year's capital income. stock, other: net taxable amounts of the
+    two pots (gains minus losses, carried losses included). Returns the capital income the
+    allowance applies to, and the stock and other amounts left after the offsetting."""
+    if other < 0 < stock:                               # other losses also offset stock gains
+        used = min(-other, stock)
+        stock, other = stock - used, other + used
+    return max(stock, 0.0) + max(other, 0.0), stock, other   # stock losses never offset other gains
+
+
+def harvest_room(stock, other, allowance):
+    """Extra gain each pot can still realize this year without tax, given the pots' net
+    amounts as in offset_losses: (stock room, other room). A stock gain first fills any stock
+    loss, then counts against the allowance; an other gain counts against the allowance after
+    other losses, and stock losses never absorb it. Both are 0 once the allowance is used."""
+    capital, _, _ = offset_losses(stock, other)
+    if capital >= allowance:
+        return 0.0, 0.0
+    return allowance - stock - other, allowance - max(stock, 0.0) - other
+
+
 def liability(ytd, carry, settings):
     """Tax for one calendar year from its realized taxable amounts per pot (ytd) and the
     losses carried in from earlier years (carry, positive numbers). Returns the tax and the
     losses left over to carry into the next year."""
-    stock = ytd["stock"] - carry["stock"]
-    other = ytd["other"] - carry["other"]
-    if other < 0 < stock:                               # other losses also offset stock gains
-        used = min(-other, stock)
-        stock, other = stock - used, other + used
-    capital = max(stock, 0.0) + max(other, 0.0)          # stock losses never offset other gains
+    capital, stock, other = offset_losses(ytd["stock"] - carry["stock"], ytd["other"] - carry["other"])
     tax = settings.capital_gains_rate * max(capital - settings.allowance, 0.0)
 
     private = ytd["private"] - carry["private"]
@@ -245,6 +261,48 @@ class TaxAccount:
         tax, _ = liability(self.ytd, self.carry, self.settings)
         due, self.paid_ytd = tax - self.paid_ytd, tax
         return due
+
+    # ---- year-end gain harvest -----------------------------------------------------------
+    def harvest_plan(self, date, prices):
+        """Gains to realize on `date` so that this year's capital income, after loss offsetting,
+        rises to the allowance and no further: the units are sold and bought back at once, so
+        the gain becomes tax-free and the cost basis rises. Only gains are realized: each asset's
+        lots are sold oldest first (FIFO, as the law requires) and the asset stops at its first
+        lot without a gain. Capital-income assets only, and none in `keep`: crypto and physical
+        gold are tax-free after the holding period, and a sale would restart it. Assets whose
+        oldest lot has the highest taxable gain per euro go first, so the fewest euros trade.
+        prices: array in ticker order. Returns [(ticker, units, taxable gain)]."""
+        ytd, carry, _ = self._state_at(date)
+        stock, other = ytd["stock"] - carry["stock"], ytd["other"] - carry["other"]
+        candidates = []
+        for i, t in enumerate(self.tickers):
+            _, share, capital, sold = self._meta[t]
+            lots = self.lots[t]
+            if capital and sold and lots and prices[i] > lots[0][2]:
+                candidates.append((share * (prices[i] - lots[0][2]) / prices[i], i, t))
+
+        plan = []
+        for _, i, t in sorted(candidates, reverse=True):
+            pot, share = POTS[self._meta[t][0]], self._meta[t][1]
+            units = taxable = 0.0
+            for lot in self.lots[t]:
+                room = harvest_room(stock, other, self.settings.allowance)[0 if pot == "stock" else 1]
+                gain = share * (prices[i] - lot[2])          # taxable gain per unit
+                if gain <= 0 or room <= _EPS:
+                    break
+                take = min(lot[1], room / gain)
+                units, taxable = units + take, taxable + take * gain
+                if pot == "stock":
+                    stock += take * gain
+                else:
+                    other += take * gain
+                if take < lot[1]:                            # the room is used up
+                    break
+            if units > _EPS:
+                plan.append((t, units, taxable))
+            if max(harvest_room(stock, other, self.settings.allowance)) <= _EPS:
+                break
+        return plan
 
     # ---- liquidation estimate ------------------------------------------------------------
     def _lot_arrays(self):

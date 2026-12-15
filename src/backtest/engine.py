@@ -11,6 +11,11 @@ a short fixed-point iteration (more costs -> smaller positions -> slightly diffe
 RealEstate (`fixed`) is bought once and never traded again: later trades rebalance only the
 other assets, around whatever weight RealEstate has drifted to.
 
+With harvest_gains, every portfolio also harvests gains on the last trading day of each year:
+it sells and at once buys back just enough units with gains to use that year's unused allowance
+(TaxAccount.harvest_plan), so the gain is realized tax-free and the cost basis rises. Losses are
+never realized for this.
+
 Every day the portfolio is also valued as if everything except RealEstate were sold that day
 after fees, spread and tax ("wealth"). This after-tax liquidation value is what all scenario
 results are measured on, so taxes deferred by holding count as owed, not as free money.
@@ -18,6 +23,7 @@ results are measured on, so taxes deferred by holding count as owed, not as free
 Rules decide when to trade:
     PeriodicRule   trade at every scheduled date (monthly rebalancing, scenario B)
     BandRule       trade only when an asset class leaves its tolerance band (scenario B)
+    HoldRule       buy at the start, never rebalance (buy and hold, scenario B)
     CrashBandRule  BandRule plus a daily crash check per asset (sensitivity run)
 
 Runners:
@@ -33,10 +39,19 @@ from src.backtest.taxes import TaxAccount
 MIN_TRADE_EUR = 0.01            # smaller position changes are not traded
 
 
+def year_ends(dates):
+    """The last date of each calendar year in `dates` that is followed by a date of a later
+    year. The final date never counts: nothing shows that it closes its year."""
+    dates = pd.DatetimeIndex(dates)
+    return set(dates[:-1][dates.year[:-1] != dates.year[1:]])
+
+
 class Portfolio:
-    def __init__(self, prices, categories, settings, fee_per_trade, spread_cost, fixed, start_cash):
+    def __init__(self, prices, categories, settings, fee_per_trade, spread_cost, fixed, start_cash,
+                 harvest_gains=False):
         """prices: price index per asset (dates x tickers); categories: tax category per ticker;
-        fixed: tickers bought once and never traded again; start_cash: EUR."""
+        fixed: tickers bought once and never traded again; start_cash: EUR; harvest_gains: use
+        each year's unused allowance with a gain harvest on the last trading day of the year."""
         self.dates = prices.index
         self.tickers = list(prices.columns)
         self._row = pd.Series(np.arange(len(prices)), index=prices.index)
@@ -47,6 +62,7 @@ class Portfolio:
         self.cash = float(start_cash)
         self.units = np.zeros(len(self.tickers))
         self.tax = TaxAccount(categories.loc[self.tickers], settings, keep=fixed)
+        self.harvest_gains = harvest_gains
         self.log = []
 
     # ---- valuation -----------------------------------------------------------------------
@@ -128,6 +144,38 @@ class Portfolio:
                          "Traded_EUR": float(np.abs(delta[traded]).sum()), "Fees_EUR": float(fees),
                          "Spread_EUR": float(spread), "Tax_EUR": float(tax)})
 
+    def harvest(self, date):
+        """Year-end gain harvest: sells the units TaxAccount.harvest_plan picks and buys the same
+        assets back at once at the same price. The sale pays a fee and the spread on both legs,
+        so every position stays, minus these costs, at a higher cost basis. An asset takes part
+        only if the tax its gain saves on a later sale is larger than these costs. Logged with
+        the reason "harvest" and the taxable gain realized (Harvested_EUR)."""
+        prices = self.prices_on(date)
+        rate = self.tax.settings.capital_gains_rate
+        legs = []
+        for ticker, units, taxable in self.tax.harvest_plan(date, prices):
+            i = self.tickers.index(ticker)
+            sold = units * prices[i]
+            bought = (sold * (1.0 - self.spread) - 2 * self.fee) / (1.0 + self.spread)   # what the costs leave
+            if rate * taxable > sold - bought:
+                legs.append((i, ticker, units, sold, bought, taxable))
+        if not legs:
+            return
+        value_before = self.value(date)
+        for i, ticker, units, _, bought, _ in legs:
+            self.tax.sell(ticker, date, units, prices[i])
+            self.tax.buy(ticker, date, bought / prices[i], prices[i])
+            self.units[i] += bought / prices[i] - units
+        tax = self.tax.settle(date)
+        assert abs(tax) < 1e-6, f"the harvest on {date:%Y-%m-%d} would pay tax ({tax:.6f} EUR)"
+        sold, bought = sum(leg[3] for leg in legs), sum(leg[4] for leg in legs)
+        self.cash -= tax                                 # the sale pays the purchase and both legs' costs
+        self.log.append({"Date": date, "Reason": "harvest", "Value_Before": value_before,
+                         "Trades": 2 * len(legs), "Turnover": 0.5 * (sold + bought) / value_before,
+                         "Traded_EUR": sold + bought, "Fees_EUR": 2 * self.fee * len(legs),
+                         "Spread_EUR": self.spread * (sold + bought), "Tax_EUR": tax,
+                         "Harvested_EUR": sum(leg[5] for leg in legs)})
+
 
 # ---- rules: when to trade -----------------------------------------------------------------
 class PeriodicRule:
@@ -181,6 +229,21 @@ class BandRule:
         self.center = portfolio.class_weights(date, self.classes)
 
 
+class HoldRule:
+    """Buys the target on the first scheduled date and never rebalances (buy and hold)."""
+
+    def __init__(self, targets):
+        self.targets, self.reason = targets, "initial"
+
+    def decide(self, date, portfolio):
+        if portfolio.is_empty() and date in self.targets.index:
+            return self.targets.loc[date]
+        return None
+
+    def after_trade(self, date, portfolio):
+        pass
+
+
 class CrashBandRule(BandRule):
     """BandRule plus a daily crash check. An asset in `crash_classes` triggers a full rebalance
     when its return since the later of `window` trading days ago and the last trade falls below
@@ -222,14 +285,19 @@ class CrashBandRule(BandRule):
 
 # ---- runners --------------------------------------------------------------------------------
 def run_rule(portfolio, calendar, rule):
-    """Steps through `calendar` day by day, trading whenever `rule` says so. Returns the daily
-    value before and after a hypothetical liquidation (Value_EUR, Wealth_EUR) and the trade log."""
+    """Steps through `calendar` day by day, trading whenever `rule` says so, and harvesting gains
+    at each year end after that day's trade (if the portfolio does so; never on the last day,
+    whose value is the result). Returns the daily value before and after a hypothetical
+    liquidation (Value_EUR, Wealth_EUR) and the trade log."""
+    harvest_days = year_ends(calendar) if portfolio.harvest_gains else set()
     rows = []
     for date in calendar:
         target = rule.decide(date, portfolio)
         if target is not None:
             portfolio.rebalance(date, target, rule.reason)
             rule.after_trade(date, portfolio)
+        if date in harvest_days:
+            portfolio.harvest(date)
         rows.append({"Date": date, "Value_EUR": portfolio.value(date),
                      "Wealth_EUR": portfolio.liquidation_value(date)})
     return pd.DataFrame(rows).set_index("Date"), pd.DataFrame(portfolio.log)
@@ -249,18 +317,24 @@ def run_from_starts(new_portfolio, calendar, new_rule, starts):
 
 
 def run_windows(new_portfolio, targets, starts, hold_years=1):
-    """Scenario A. For each start date: a fresh portfolio buys the target, holds it untouched and
-    is sold on the first trading day more than `hold_years` later (RealEstate is kept and counted
-    at its value). Returns one row per window with the after-tax result."""
+    """Scenario A. For each start date: a fresh portfolio buys the target, holds it untouched
+    (apart from the year-end gain harvest, if it does so) and is sold on the first trading day
+    more than `hold_years` later (RealEstate is kept and counted at its value). Returns one row
+    per window with the after-tax result; Costs_EUR are the fees and spread of every trade and
+    of the final sale, Tax_EUR the tax paid along the way and on the final sale."""
     rows = []
     for start in starts:
         pf = new_portfolio()
         end = pf.dates[pf.dates > start + pd.DateOffset(years=hold_years)][0]
         pf.rebalance(start, targets.loc[start], "buy")
+        if pf.harvest_gains:
+            for day in sorted(d for d in year_ends(pf.dates) if start < d < end):
+                pf.harvest(day)
         sale_tax = pf.tax.liquidation_tax(end, pf.prices_on(end))
         wealth = pf.liquidation_value(end)
-        buy = pf.log[0]
+        log = pd.DataFrame(pf.log)
         rows.append({"Start": start, "End": end, "Wealth_EUR": wealth,
-                     "Return": wealth / pf.start_value - 1.0, "Tax_EUR": sale_tax,
-                     "Costs_EUR": buy["Fees_EUR"] + buy["Spread_EUR"] + (pf.value(end) - wealth - sale_tax)})
+                     "Return": wealth / pf.start_value - 1.0, "Tax_EUR": log["Tax_EUR"].sum() + sale_tax,
+                     "Costs_EUR": (log["Fees_EUR"] + log["Spread_EUR"]).sum() + (pf.value(end) - wealth - sale_tax),
+                     "Harvests": int((log["Reason"] == "harvest").sum())})
     return pd.DataFrame(rows)

@@ -1,18 +1,34 @@
 """Plots for the walk-forward backtest (notebook 10).
 
-Every approach keeps the same colour in every chart (its position in APPROACHES). In charts that
-compare rebalancing styles, the first style (bands) is drawn solid / filled and the second
-(monthly) dashed / hollow, so colour always means approach and line style always means
-rebalancing. The two time-series charts are interactive HTML files: click a name in the legend to
-hide or show it, double-click to show only that one, or use the buttons; drag to zoom,
-double-click the plot to reset. They open offline in any browser.
+Every approach keeps the same colour in every chart (its position in APPROACHES); your current
+portfolio is dark slate, the reference every approach is compared with. In charts that compare
+rebalancing styles, the styles keep their order (bands, monthly, hold): solid, dashed and dotted
+lines; filled circles, hollow circles and diamonds. So colour always means approach and line or
+marker style always means rebalancing. The two time-series charts are interactive HTML files:
+click a name in the legend to hide or show it, double-click to show only that one, or use the
+buttons; drag to zoom, double-click the plot to reset. They open offline in any browser.
 """
 import matplotlib.pyplot as plt
 import numpy as np
 import plotly.graph_objects as go
 from matplotlib.lines import Line2D
+from matplotlib.ticker import FuncFormatter
 
+from src.backtest.approaches import APPROACHES, CURRENT
 from src.optimization.optimization_plots import PALETTE, SLATE, GRID
+
+DASHES = ["solid", "dash", "dot"]                        # per rebalancing style, in order (plotly)
+MPL_DASHES = {"solid": "-", "dash": "--", "dot": ":"}    # the same in matplotlib
+MARKERS = [("o", True), ("o", False), ("D", True)]       # per rebalancing style: shape, filled
+
+
+def approach_colours(approaches):
+    """Colour per approach: PALETTE in the order of `approaches`, your current portfolio in dark
+    slate, so it reads as the reference in every chart."""
+    colours, others = {}, iter(PALETTE)
+    for approach in approaches:
+        colours[approach] = SLATE if approach == CURRENT else next(others)
+    return colours
 
 
 def _style(ax):
@@ -35,9 +51,7 @@ def _line_styles(columns):
     both in order of first appearance."""
     approaches = list(dict.fromkeys(columns.get_level_values(0)))
     styles = list(dict.fromkeys(columns.get_level_values(1)))
-    colour = {a: PALETTE[i] for i, a in enumerate(approaches)}
-    dash = {s: "solid" if j == 0 else "dash" for j, s in enumerate(styles)}
-    return colour, dash
+    return approach_colours(approaches), {s: DASHES[j] for j, s in enumerate(styles)}
 
 
 def _finish_interactive(fig, title, y_title, filename, save_dir, y_suffix=""):
@@ -92,23 +106,28 @@ def plot_drawdowns(wealth, title, filename, save_dir=None):
     _finish_interactive(fig, title, "Drawdown after tax (%)", filename, save_dir, y_suffix="%")
 
 
-def plot_start_date_sharpe(summary, approaches, winner, save_dir=None):
+def plot_start_date_sharpe(summary, approaches, styles, winner, save_dir=None):
     """Scenario B: Sharpe ratio across start dates for every combination. The line runs from the
-    worst to the best start date, the dot is the median (the winner rule); filled = first
-    rebalancing style, hollow = second. summary: start_date_summary, indexed by (Approach,
-    Rebalancing); winner: the winning (Approach, Rebalancing)."""
-    styles = list(dict.fromkeys(summary.index.get_level_values(1)))
-    rows = [(a, s) for a in approaches for s in styles]
-    gap = len(styles) + 0.8                              # space between approaches
-    y = {(a, s): i * gap + j for i, a in enumerate(approaches) for j, s in enumerate(styles)}
+    worst to the best start date, the marker is the median (the winner rule): one marker per
+    rebalancing style, in the order of `styles`. summary: start_date_summary, indexed by
+    (Approach, Rebalancing); combinations missing from it (the reference runs with hold only) get
+    no row. winner: the winning (Approach, Rebalancing)."""
+    colours = approach_colours(approaches)
+    rows = [(a, s) for a in approaches for s in styles if (a, s) in summary.index]
+    y, pos = {}, 0.0
+    for i, (approach, style) in enumerate(rows):
+        if i and approach != rows[i - 1][0]:
+            pos += 0.8                                   # space between approaches
+        y[(approach, style)] = pos
+        pos += 1.0
 
     fig, ax = plt.subplots(figsize=(11, 0.42 * len(rows) + 1.6))
     for (approach, style), pos in y.items():
-        row, colour = summary.loc[(approach, style)], PALETTE[approaches.index(approach)]
-        filled = style == styles[0]
+        row, colour = summary.loc[(approach, style)], colours[approach]
+        marker, filled = MARKERS[styles.index(style)]
         ax.plot([row["Worst_Sharpe"], row["Best_Sharpe"]], [pos, pos], color=colour, lw=2, alpha=0.45,
                 solid_capstyle="round")
-        ax.scatter(row["Median_Sharpe"], pos, s=60, zorder=3, linewidths=1.8, edgecolors=colour,
+        ax.scatter(row["Median_Sharpe"], pos, s=60, marker=marker, zorder=3, linewidths=1.8, edgecolors=colour,
                    facecolors=colour if filled else "white")
         ax.annotate(f"{row['Median_Sharpe']:.2f}", (row["Median_Sharpe"], pos), xytext=(0, 6),
                     textcoords="offset points", ha="center", va="bottom", fontsize=8.5, color=SLATE)
@@ -125,7 +144,7 @@ def plot_start_date_sharpe(summary, approaches, winner, save_dir=None):
     ax.set_axisbelow(True)
     ax.set_xlabel("Sharpe ratio after costs and tax")
     handles = [Line2D([], [], color=SLATE, lw=2, alpha=0.45, label="worst to best start date")] + [
-        Line2D([], [], ls="", marker="o", ms=7, mew=1.8, color=SLATE, mfc=SLATE if j == 0 else "white",
+        Line2D([], [], ls="", marker=MARKERS[j][0], ms=7, mew=1.8, color=SLATE, mfc=SLATE if MARKERS[j][1] else "white",
                label=f"median, {s.lower()}") for j, s in enumerate(styles)]
     ax.legend(handles=handles, frameon=False, loc="upper left", bbox_to_anchor=(1.01, 1))
     ax.set_title("Scenario B: Sharpe ratio across start dates", loc="left", fontsize=12)
@@ -139,9 +158,10 @@ def plot_window_returns(windows, approaches, save_dir=None):
     """Scenario A: after-tax return of each one-year window (y) by its start date (x),
     one line per approach."""
     r = windows.pivot(index="Start", columns="Approach", values="Return")[list(approaches)] * 100
+    colours = approach_colours(approaches)
     fig, ax = plt.subplots(figsize=(11, 5.5))
-    for i, name in enumerate(r.columns):
-        ax.plot(r.index, r[name], lw=2, marker="o", ms=4, color=PALETTE[i], label=name)
+    for name in r.columns:
+        ax.plot(r.index, r[name], lw=2, marker="o", ms=4, color=colours[name], label=name)
     ax.axhline(0, color=SLATE, lw=0.8)
     ax.set_xlabel("Start of the one-year holding window")
     ax.set_ylabel("Return after costs and tax (%)")
@@ -158,13 +178,14 @@ def plot_live_allocations(class_table, winner, save_dir=None):
     """Class weights (%) of every approach at the live date; the winning approach is marked in
     the legend."""
     classes, names = list(class_table.index), list(class_table.columns)
+    colours = approach_colours(names)
     y = np.arange(len(classes))
     h = 0.8 / len(names)
     fig, ax = plt.subplots(figsize=(11, 6.5))
     for j, name in enumerate(names):
         label = f"{name} (winner)" if name == winner else name
         ax.barh(y + (j - (len(names) - 1) / 2) * h, class_table[name].to_numpy() * 100, height=h * 0.9,
-                color=PALETTE[j], label=label)
+                color=colours[name], label=label)
     ax.set_yticks(y)
     ax.set_yticklabels(classes)
     ax.invert_yaxis()
@@ -178,4 +199,31 @@ def plot_live_allocations(class_table, winner, save_dir=None):
     fig.tight_layout()
     if save_dir is not None:
         fig.savefig(save_dir / "live_class_allocation.png", dpi=150, bbox_inches="tight")
+    plt.show()
+
+
+def plot_current_vs_winner(wealth, styles, title, filename, save_dir=None):
+    """The winner and the reference (your current portfolio traced back and held) over the same
+    days: value after selling and tax (top) and drawdown from the previous peak (bottom).
+    wealth: dates x (Approach, Rebalancing) columns. Colours as in every chart; line style by
+    rebalancing, in the order of `styles`."""
+    colours = approach_colours(APPROACHES)
+    dash = {s: MPL_DASHES[DASHES[j]] for j, s in enumerate(styles)}
+    drawdown = (wealth / wealth.cummax() - 1) * 100
+    fig, (top, bottom) = plt.subplots(2, 1, figsize=(11, 7.5), sharex=True, gridspec_kw={"height_ratios": [3, 2]})
+    for approach, style in wealth.columns:
+        line = dict(color=colours[approach], ls=dash[style], lw=2)
+        top.plot(wealth.index, wealth[(approach, style)], label=_label(approach, style), **line)
+        bottom.plot(drawdown.index, drawdown[(approach, style)], **line)
+    top.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:,.0f}"))
+    top.set_ylabel("Value after selling and tax (EUR)")
+    bottom.set_ylabel("Drawdown after tax (%)")
+    bottom.axhline(0, color=SLATE, lw=0.8)
+    for ax in (top, bottom):
+        _style(ax)
+    _legend_outside(top)
+    top.set_title(title, loc="left", fontsize=12)
+    fig.tight_layout()
+    if save_dir is not None:
+        fig.savefig(save_dir / filename, dpi=150, bbox_inches="tight")
     plt.show()

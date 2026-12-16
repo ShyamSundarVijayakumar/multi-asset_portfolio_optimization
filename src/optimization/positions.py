@@ -51,10 +51,20 @@ def pnl_gap(pos):
     return float((implied - pos["Unrealized PnL (EUR)"]).abs().max())
 
 
+def position_tickers(pos, mapper):
+    """Pipeline ticker of every position, linked the way notebook 03 builds the asset classes: by
+    ISIN, else by Security Name (crypto and hand-entered assets often have no real ISIN). NaN where
+    the mapper has neither."""
+    ticker_col = "yfinance_tickters" if "yfinance_tickters" in mapper.columns else "yfinance_tickers"
+    by_isin = mapper.dropna(subset=["ISIN"]).set_index("ISIN")[ticker_col].to_dict()
+    by_name = mapper.dropna(subset=["Security Name"]).set_index("Security Name")[ticker_col].to_dict()
+    return pos["ISIN"].astype(str).str.strip().map(by_isin).fillna(pos["Security Name"].map(by_name))
+
+
 def current_weights(pos, mapper, classes, fixed_class_weights, cash_class="Bond"):
     """Today's weight of every pipeline ticker in the current holdings (the "Current portfolio"
-    of notebook 10), linked as in the risk dashboard: a position whose ISIN the ticker mapper
-    links to a pipeline ticker counts for that ticker; uninvested broker cash (ISIN cash_...)
+    of notebook 10), linked as in the risk dashboard: a position the ticker mapper links to a
+    pipeline ticker (position_tickers) counts for that ticker; uninvested broker cash (ISIN cash_...)
     and bonds entered by hand (ISIN bonds_...) count for `cash_class`, the cash series (split
     equally if it has several tickers); real estate keeps the fixed class weight that every
     approach uses. Positions the pipeline does not model (not in the mapper, or a ticker without
@@ -62,9 +72,8 @@ def current_weights(pos, mapper, classes, fixed_class_weights, cash_class="Bond"
 
     Returns the weights (Series in the order of `classes`, summing to 1) and the left-out
     positions with their share of the total value (largest first)."""
-    ticker_col = "yfinance_tickters" if "yfinance_tickters" in mapper.columns else "yfinance_tickers"
     isin = pos["ISIN"].astype(str).str.strip()
-    ticker = isin.map(mapper.drop_duplicates("ISIN").set_index("ISIN")[ticker_col])
+    ticker = position_tickers(pos, mapper)
     fixed = classes.index[classes.isin(list(fixed_class_weights))]
     real_estate = is_real_estate(pos)
     modelled = ticker.isin(classes.index.difference(fixed)) & ~real_estate

@@ -1,19 +1,23 @@
 """The approaches' inputs and target weights at one rebalance date (notebook 10).
 
-The five model approaches use the same constraints, the same shrunk correlation R and the same
-exact solver; only the expected returns and the volatilities differ. Your current portfolio runs
-alongside them as a reference:
+Every approach sets one weight per asset class within the same class bounds, splits each class over
+its assets by inverse volatility (from its own volatilities) and uses the same shrunk correlation R
+and the same exact solver; only the expected returns, the volatilities and the rule for choosing
+the class weights differ. Your current portfolio runs alongside them as a reference:
 
-    approach                        expected returns      volatilities   weights
-    Pipeline                        notebook 07 prior     predicted      max Sharpe
-    Prior + historical covariance   notebook 07 prior     historical     max Sharpe
-    Historical mean-variance        historical mean       historical     max Sharpe
+    approach                        expected returns      volatilities   class weights
+    Pipeline                        notebook 07 prior     predicted      highest net return at the
+    Prior + historical covariance   notebook 07 prior     historical     risk target (TARGETED)
+    Historical mean-variance        historical mean       historical
     Historical min-variance         -                     historical     min variance
-    Equal weight                    -                     -              fixed weights as given,
-                                                                         the rest split equally
+    Equal weight                    -                     historical     as equal as the bounds allow
+                                                          (split only)
     Current portfolio (reference)   -                     -              the mix that grows into
                                                                          today's weights if held
                                                                          (drift_adjusted)
+
+Net return = expected return minus the trading cost of moving the class weights from where the
+portfolio stands (with_trading_cost); min variance and equal weight ignore returns and costs.
 The model approaches use only data up to the rebalance date. The current portfolio is a reference
 and never a candidate: today's weights are known only at the end of the test period, so placing
 them on a past date would use information from after that date (look-ahead). drift_adjusted traces
@@ -24,12 +28,13 @@ import numpy as np
 import pandas as pd
 
 from src.calibration.shrinkage import build_expected_returns, class_betas, class_portfolio_vol
-from src.optimization.exact_frontier import efficient_frontier, max_sharpe, max_return, min_variance
-from src.optimization.portfolio import build_spec, equal_weight
+from src.optimization.exact_frontier import at_risk_target, min_variance
+from src.optimization.portfolio import build_spec, equal_class_weight, with_trading_cost
 from src.risk.covariance import align_returns, build_covariance, embed_synthetic, shrunk_correlation
 
 MODEL_APPROACHES = ["Pipeline", "Prior + historical covariance", "Historical mean-variance",
                     "Historical min-variance", "Equal weight"]
+TARGETED = MODEL_APPROACHES[:3]                      # highest net return at the risk target
 CURRENT = "Current portfolio"                         # the reference: shown everywhere, never a candidate
 APPROACHES = MODEL_APPROACHES + [CURRENT]
 
@@ -89,36 +94,39 @@ def prior_returns(history, classes, ret_pred, vol_pred, k, rf_annual, sr0, overr
     return mu.set_index("Ticker")["Expected_Return_20D"]
 
 
-def _spec(tickers, classes, mu, vol_annual, R, rf20, max_weight, fixed_class_weights, date, horizon=20):
+def _spec(tickers, classes, mu, vol_annual, R, rf20, class_bounds, fixed_class_weights, date, horizon=20):
     sigma = build_covariance(R, vol_annual.loc[tickers] * np.sqrt(horizon / 252))
     opt = pd.DataFrame({"Date": date, "Ticker": tickers, "Asset_Class": classes.loc[tickers].to_numpy(),
                         "Expected_Return_20D": mu.loc[tickers].to_numpy(), "RF_20D": rf20})
-    return build_spec(opt, sigma, max_weight=max_weight, fixed_class_weights=fixed_class_weights)
+    return build_spec(opt, sigma, class_bounds, fixed_class_weights)
 
 
-def _max_sharpe(spec):
-    """Max-Sharpe weights; min variance if no portfolio can beat the risk-free rate
-    (possible with historical means). Returns (weights, used_min_variance)."""
-    if spec.mu @ max_return(spec) <= spec.rf:
-        return min_variance(spec), True
-    return max_sharpe(spec, efficient_frontier(spec, n_points=20)), False
-
-
-def target_weights(spec_by_name):
-    """Weights per approach from their specs, plus which ones fell back to min variance."""
-    W, fallback = {}, {}
+def target_weights(spec_by_name, vol_target, x_now=None, cost_rate=0.0):
+    """Asset weights per approach from their specs, and the rule each one used. The TARGETED
+    approaches take the highest net return whose 20-day risk is at most vol_target, net of the
+    cost of moving from x_now[name] (class weights; x_now None: bought from cash, so no cost);
+    min variance and equal weight need neither."""
+    W, rule = {}, {}
     for name, spec in spec_by_name.items():
         if name == "Equal weight":
-            W[name], fallback[name] = equal_weight(spec), False
+            W[name], rule[name] = equal_class_weight(spec), "equal within bounds"
         elif name == "Historical min-variance":
-            W[name], fallback[name] = min_variance(spec), False
+            W[name], rule[name] = min_variance(spec), "min variance"
         else:
-            W[name], fallback[name] = _max_sharpe(spec)
-    return W, fallback
+            start = None if x_now is None else x_now[name]
+            W[name], rule[name] = at_risk_target(with_trading_cost(spec, start, cost_rate), vol_target)
+    return W, rule
+
+
+def grown_classes(weights, prices, start, end, classes):
+    """Class weights on `end` of a portfolio bought with `weights` (Series by ticker) on `start` and
+    left untouched: where it stands when the next target is chosen."""
+    held = weights * (prices.loc[end] / prices.loc[start])[weights.index]
+    return (held / held.sum()).groupby(classes.loc[weights.index]).sum()
 
 
 def specs_at_date(date, features, oos_preds, k_by_fold, classes, synthetic_classes, window,
-                  rf_annual, re_return, sr0, max_weight, fixed_class_weights, horizon=20):
+                  rf_annual, re_return, sr0, class_bounds, fixed_class_weights, horizon=20):
     """All five approaches' PortfolioSpecs at one rebalance date, from data up to that date."""
     tickers = classes.index.tolist()
     synthetic = classes.index[classes.isin(synthetic_classes)].tolist()
@@ -141,7 +149,7 @@ def specs_at_date(date, features, oos_preds, k_by_fold, classes, synthetic_class
                              overrides={"Bond": rf_annual, "RealEstate": re_return}, horizon=horizon)
     mu_hist, vol_hist = historical_inputs(history, win, tickers, horizon=horizon)
     rf20 = rf_annual * horizon / 252
-    args = (R, rf20, max_weight, fixed_class_weights, date, horizon)
+    args = (R, rf20, class_bounds, fixed_class_weights, date, horizon)
     return {
         "Pipeline": _spec(tickers, classes, mu_prior, vol_pred, *args),
         "Prior + historical covariance": _spec(tickers, classes, mu_prior, vol_hist, *args),

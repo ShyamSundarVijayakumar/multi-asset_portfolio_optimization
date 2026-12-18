@@ -1,139 +1,183 @@
-"""Exact (non-evolutionary) solutions on the same PortfolioSpec, used to check NSGA-II
-in notebook 09 and as the Markowitz solver for the benchmarks in notebook 10.
+"""Exact (non-evolutionary) solutions of the class-level problem: the check on NSGA-II in
+notebook 09 and the solver for every approach in the notebook 10 backtest.
 
-min variance and points on the frontier: convex quadratic problems, solved with SLSQP
-max return: linear problem, solved exactly by filling the highest-return assets to the cap
-max Sharpe: SLSQP on the Sharpe ratio, started from the best frontier point
+The variables are the free class weights x (RealEstate is fixed). The trading cost puts a kink into
+the net return wherever a class weight equals today's; each kink is removed the standard way, with
+one extra variable t >= |x - x_now| per free class, so every problem stays smooth:
+
+    max net return                    linear program (HiGHS)
+    min variance                      quadratic program (SLSQP), optionally with a net-return floor
+    max net return under a risk cap   linear objective, quadratic risk constraint (SLSQP)
+    at the risk target                the last one, or min variance / max net return when the
+                                      target lies outside the risk range the bounds allow
 """
+import warnings
+
 import numpy as np
 import pandas as pd
-from scipy.optimize import Bounds, LinearConstraint, minimize
+from scipy.optimize import Bounds, LinearConstraint, NonlinearConstraint, linprog, minimize
 
-from src.optimization.portfolio import full_weights, portfolio_stats
-
-
-def _slsqp(spec, objective, x0, target_return=None):
-    free, fixed = spec.free_idx, spec.fixed_idx
-    w_fixed = spec.fixed.to_numpy()
-    mu_free = spec.mu[free]
-    ret_fixed = float(spec.mu[fixed] @ w_fixed)
-    mu_scale = np.abs(mu_free).mean()
-
-    cons = [{"type": "eq", "fun": lambda x: x.sum() - spec.budget, "jac": lambda x: np.ones_like(x)}]
-    if target_return is not None:
-        cons.append({"type": "ineq",
-                     "fun": lambda x: (mu_free @ x + ret_fixed - target_return) / mu_scale,
-                     "jac": lambda x: mu_free / mu_scale})
-    res = minimize(objective, x0, jac=True, method="SLSQP", bounds=[(0.0, spec.max_weight)] * len(free),
-                   constraints=cons, options={"ftol": 1e-14, "maxiter": 2000})
-    # Status 8 ("positive directional derivative for linesearch"): SLSQP cannot improve any further at
-    # its numerical precision. Its point is accepted only if it meets every constraint and, when the
-    # start was feasible, is no worse than the start; anything else stops the run.
-    start_feasible = _feasible(spec, x0, target_return)
-    precision_stop = (res.status == 8 and _feasible(spec, res.x, target_return)
-                      and (not start_feasible or res.fun <= objective(x0)[0] + 1e-12))
-    if res.success or precision_stop:
-        return np.clip(res.x, 0.0, spec.max_weight)
-
-    # Fallback when SLSQP does not converge (e.g. it cycles until its iteration limit): trust-constr,
-    # slower but more robust. Its answer must also meet every constraint.
-    A = np.ones((1, len(free)))
-    lin = [LinearConstraint(A, spec.budget, spec.budget)]
-    if target_return is not None:
-        lin.append(LinearConstraint(mu_free[None, :], target_return - ret_fixed, np.inf))
-    alt = minimize(objective, x0, jac=True, method="trust-constr", bounds=Bounds(0.0, spec.max_weight),
-                   constraints=lin, options={"gtol": 1e-12, "xtol": 1e-14, "maxiter": 5000})
-    assert alt.status in (1, 2) and _feasible(spec, alt.x, target_return), \
-        f"SLSQP failed ({res.message}) and trust-constr failed ({alt.message})"
-    return np.clip(alt.x, 0.0, spec.max_weight)
+from src.optimization.portfolio import asset_weights, full_class_weights, portfolio_stats, project_bounded_simplex
 
 
-def _feasible(spec, x, target_return=None, tol=1e-8):
-    """Free-asset weights within [0, cap], summing to the budget, meeting the return target."""
-    ok = abs(x.sum() - spec.budget) <= tol and (x >= -tol).all() and (x <= spec.max_weight + tol).all()
-    if target_return is not None:
-        ret = spec.mu[spec.free_idx] @ x + spec.mu[spec.fixed_idx] @ spec.fixed.to_numpy()
-        ok = ok and ret >= target_return - tol
-    return bool(ok)
+class _Problem:
+    """Variables z = [x, t]: x the free class weights, t >= |x - x_now| (only with a trading cost)."""
+
+    def __init__(self, spec):
+        self.spec, self.free = spec, spec.free_idx
+        self.k = len(self.free)
+        self.n_t = self.k if spec.x_now is not None else 0
+        self.lo, self.hi = spec.lower[self.free], spec.upper[self.free]
+        self.bounds = Bounds(np.r_[self.lo, np.zeros(self.n_t)], np.r_[self.hi, np.ones(self.n_t)])
+        self.linear = [LinearConstraint(np.r_[np.ones(self.k), np.zeros(self.n_t)][None, :], spec.budget, spec.budget)]
+        if self.n_t:
+            eye, now = np.eye(self.k), spec.x_now[self.free]
+            self.linear += [LinearConstraint(np.hstack([eye, eye]), now, np.inf),      # t + x >= x_now
+                            LinearConstraint(np.hstack([-eye, eye]), -now, np.inf)]    # t - x >= -x_now
+        m, self.S = spec.class_mu, spec.class_sigma
+        fixed = spec.upper == spec.lower
+        self.ret_grad = np.r_[m[self.free], -spec.cost_rate * np.ones(self.n_t)]      # net return is linear in z
+        self.ret_fixed = float(m[fixed] @ spec.lower[fixed])
+        self.var_scale = float(np.diag(self.S)[self.free].mean())                     # objectives near 1 for SLSQP
+        self.ret_scale = max(float(np.abs(m[self.free]).mean()), 1e-8)
+
+    def z(self, x):
+        """z for free class weights x, with t at its smallest feasible value."""
+        return np.r_[x, np.abs(x - self.spec.x_now[self.free]) if self.n_t else np.empty(0)]
+
+    def net_return(self, x):
+        return float(self.ret_grad @ self.z(x)) + self.ret_fixed
+
+    def volatility(self, x):
+        X = full_class_weights(self.spec, x)[0]
+        return float(np.sqrt(X @ self.S @ X))
+
+    def variance(self, z):
+        X = full_class_weights(self.spec, z[:self.k])[0]
+        g = self.S @ X
+        return float(X @ g), np.r_[2 * g[self.free], np.zeros(self.n_t)]
+
+    def feasible(self, z, constraints=(), tol=1e-8):
+        ok = bool((z >= self.bounds.lb - tol).all() and (z <= self.bounds.ub + tol).all())
+        for c in self.linear + list(constraints):
+            v = c.A @ z if isinstance(c, LinearConstraint) else np.atleast_1d(c.fun(z))
+            ok = ok and bool(((v >= c.lb - tol) & (v <= c.ub + tol)).all())
+        return ok
+
+    def solve(self, objective, x0, constraints=()):
+        """Minimizes objective(z) -> (value, gradient) from free class weights x0; returns free class weights."""
+        z0, cons = self.z(x0), self.linear + list(constraints)
+        with warnings.catch_warnings():
+            # SLSQP's line search can step a hair outside the bounds; SciPy clips the point back and
+            # warns. The clipping is harmless here: the result is checked and projected below.
+            warnings.filterwarnings("ignore", message="Values in x were outside bounds", category=RuntimeWarning)
+            res = minimize(objective, z0, jac=True, method="SLSQP", bounds=self.bounds, constraints=cons,
+                           options={"ftol": 1e-12, "maxiter": 1000})
+        # Status 8 ("positive directional derivative for linesearch"): SLSQP cannot improve any further at
+        # its precision. Accepted only if feasible and, when the start was feasible, no worse than the start.
+        start_ok = self.feasible(z0, constraints)
+        done = res.success or (res.status == 8 and (not start_ok or res.fun <= objective(z0)[0] + 1e-12))
+        if not (done and self.feasible(res.x, constraints)):
+            # Fallback when SLSQP does not converge: trust-constr, slower but more robust
+            alt = minimize(objective, z0, jac=True, method="trust-constr", bounds=self.bounds, constraints=cons,
+                           options={"gtol": 1e-10, "xtol": 1e-12, "maxiter": 5000})
+            assert alt.status in (1, 2) and self.feasible(alt.x, constraints), \
+                f"SLSQP failed ({res.message}) and trust-constr failed ({alt.message})"
+            res = alt
+        return project_bounded_simplex(res.x[:self.k], self.spec.budget, self.lo, self.hi)[0]
 
 
-def _variance_objective(spec):
-    free = spec.free_idx
-    scale = float(np.diag(spec.sigma).mean())          # keeps the objective near 1 for SLSQP's tolerance
-
-    def f(x):
-        w = full_weights(spec, x)[0]
-        g = spec.sigma @ w
-        return float(w @ g) / scale, 2 * g[free] / scale
-    return f
+def _start(p):
+    """A feasible start: the budget split equally, as far as the bounds allow."""
+    return project_bounded_simplex(np.full(p.k, p.spec.budget / p.k), p.spec.budget, p.lo, p.hi)[0]
 
 
-def _equal_start(spec):
-    return np.full(len(spec.free_idx), spec.budget / len(spec.free_idx))
+def _min_variance_x(p, net_return=None, x0=None):
+    floor = []
+    if net_return is not None:
+        floor = [LinearConstraint(p.ret_grad[None, :] / p.ret_scale, (net_return - p.ret_fixed) / p.ret_scale, np.inf)]
+    objective = lambda z: tuple(v / p.var_scale for v in p.variance(z))
+    return p.solve(objective, _start(p) if x0 is None else x0, floor)
 
 
-def min_variance(spec, target_return=None, x0=None):
-    """Lowest-risk portfolio, optionally with expected return >= target_return. Full weights."""
-    x0 = _equal_start(spec) if x0 is None else x0
-    x = _slsqp(spec, _variance_objective(spec), x0, target_return)
-    return full_weights(spec, x)[0]
+def _max_return_x(p):
+    eye, a_ub, b_ub = np.eye(p.k), None, None
+    if p.n_t:                                   # the t >= |x - x_now| rows, written as A z <= b
+        now = p.spec.x_now[p.free]
+        a_ub, b_ub = np.block([[-eye, -eye], [eye, -eye]]), np.r_[-now, now]
+    res = linprog(-p.ret_grad, A_ub=a_ub, b_ub=b_ub, A_eq=p.linear[0].A, b_eq=[p.spec.budget],
+                  bounds=np.column_stack([p.bounds.lb, p.bounds.ub]), method="highs")
+    assert res.status == 0, f"max-return linear program failed: {res.message}"
+    return project_bounded_simplex(res.x[:p.k], p.spec.budget, p.lo, p.hi)[0]
+
+
+def _max_return_at_x(p, vol_cap, x0):
+    cap2 = vol_cap ** 2
+    risk = NonlinearConstraint(lambda z: (cap2 - p.variance(z)[0]) / cap2, 0.0, np.inf,
+                               jac=lambda z: (-p.variance(z)[1] / cap2)[None, :])
+    objective = lambda z: (-(p.ret_grad @ z) / p.ret_scale, -p.ret_grad / p.ret_scale)
+    return p.solve(objective, x0, [risk])
+
+
+def _assets(spec, x):
+    return asset_weights(spec, full_class_weights(spec, x))[0]
+
+
+def min_variance(spec, net_return=None, x0=None):
+    """Lowest-risk portfolio, optionally with net return >= net_return. Asset weights."""
+    return _assets(spec, _min_variance_x(_Problem(spec), net_return, x0))
 
 
 def max_return(spec):
-    """Highest-return portfolio: fill the free assets in order of expected return up to the cap."""
-    x = np.zeros(len(spec.free_idx))
-    left = spec.budget
-    for i in np.argsort(-spec.mu[spec.free_idx]):
-        x[i] = min(spec.max_weight, left)
-        left -= x[i]
-        if left <= 1e-15:
-            break
-    return full_weights(spec, x)[0]
+    """Highest net return the bounds allow (a linear program). Asset weights."""
+    return _assets(spec, _max_return_x(_Problem(spec)))
+
+
+def at_risk_target(spec, vol_target):
+    """Asset weights with the highest net return whose 20-day risk is at most vol_target, and the
+    rule used: "at target"; "min variance" when even the lowest-risk portfolio is above the target;
+    "max return" when even the highest-return portfolio is below it."""
+    p = _Problem(spec)
+    x_min = _min_variance_x(p)
+    if vol_target <= p.volatility(x_min):
+        return _assets(spec, x_min), "min variance"
+    x_max = _max_return_x(p)
+    if vol_target >= p.volatility(x_max):
+        return _assets(spec, x_max), "max return"
+    # start inside the cap: on the segment from x_min to x_max, where its risk reaches the target
+    lo, hi = 0.0, 1.0
+    for _ in range(60):
+        mid = (lo + hi) / 2
+        lo, hi = (mid, hi) if p.volatility(x_min + mid * (x_max - x_min)) <= vol_target else (lo, mid)
+    return _assets(spec, _max_return_at_x(p, vol_target, x_min + lo * (x_max - x_min))), "at target"
 
 
 def efficient_frontier(spec, n_points=50):
-    """n_points exact frontier portfolios from min variance to max return.
-    Returns full weights (one column per ticker) and portfolio_stats."""
-    w_min, w_max = min_variance(spec), max_return(spec)
-    r_min, r_max = spec.mu @ w_min, spec.mu @ w_max
-    rows, x = [w_min], w_min[spec.free_idx]
-    for target in np.linspace(r_min, r_max, n_points)[1:-1]:
-        w = min_variance(spec, target, x0=x)
-        rows.append(w)
-        x = w[spec.free_idx]
-    rows.append(w_max)
-    W = np.vstack(rows)
-    return pd.concat([pd.DataFrame(W, columns=spec.tickers), portfolio_stats(spec, W)], axis=1)
+    """n_points exact frontier portfolios from min variance to max net return: class weights (one
+    column per class) and portfolio_stats."""
+    p = _Problem(spec)
+    x_min, x_max = _min_variance_x(p), _max_return_x(p)
+    rows, x = [x_min], x_min
+    for target in np.linspace(p.net_return(x_min), p.net_return(x_max), n_points)[1:-1]:
+        x = _min_variance_x(p, target, x0=x)
+        rows.append(x)
+    rows.append(x_max)
+    X = full_class_weights(spec, np.vstack(rows))
+    return pd.concat([pd.DataFrame(X, columns=spec.class_names), portfolio_stats(spec, asset_weights(spec, X))],
+                     axis=1)
 
 
-def min_volatility_at(spec, returns):
-    """Exact lowest 20-day risk achievable at each expected return in `returns`."""
-    w_min, w_max = min_variance(spec), max_return(spec)
-    r_min, r_max = spec.mu @ w_min, spec.mu @ w_max
-    vol = lambda w: float(np.sqrt(w @ spec.sigma @ w))
+def min_volatility_at(spec, net_returns):
+    """Exact lowest 20-day risk achievable at each net return in `net_returns`."""
+    p = _Problem(spec)
+    x_min, x_max = _min_variance_x(p), _max_return_x(p)
+    r_min, r_max = p.net_return(x_min), p.net_return(x_max)
     out = []
-    for r in returns:
+    for r in net_returns:
         if r <= r_min:
-            out.append(vol(w_min))
+            out.append(p.volatility(x_min))
         elif r >= r_max - 1e-12:
-            out.append(vol(w_max))
+            out.append(p.volatility(x_max))
         else:
-            out.append(vol(min_variance(spec, r)))
+            out.append(p.volatility(_min_variance_x(p, r)))
     return np.array(out)
-
-
-def max_sharpe(spec, frontier=None):
-    """Highest-Sharpe portfolio. Starts SLSQP from the best point of the exact frontier."""
-    frontier = efficient_frontier(spec) if frontier is None else frontier
-    x0 = frontier.loc[frontier["Sharpe_20D"].idxmax(), spec.tickers].to_numpy(dtype=float)[spec.free_idx]
-    free = spec.free_idx
-
-    def neg_sharpe(x):
-        w = full_weights(spec, x)[0]
-        g = spec.sigma @ w
-        vol = np.sqrt(w @ g)
-        excess = w @ spec.mu - spec.rf
-        grad = (spec.mu / vol - excess * g / vol ** 3)[free]
-        return -excess / vol, -grad
-
-    return full_weights(spec, _slsqp(spec, neg_sharpe, x0))[0]

@@ -1,6 +1,23 @@
-"""Switching plan (notebook 11): the orders that move today's holdings to the final allocation of
-notebook 10, and what they cost in fees, spread and German tax, from the lots and the tax year
-that src/switching/tax_history.py rebuilds from your platform input files.
+"""Switching plan (notebook 11): the orders that move today's holdings to the class weights of
+notebook 10's final allocation, and what they cost in fees, spread and German tax, from the lots and
+the tax year that src/switching/tax_history.py rebuilds from your platform input files.
+
+Class targets: RealEstate keeps its value; the rest of the modelled value, after the costs and the
+tax of the switch, is shared by the other classes in the final allocation's proportions. The class
+Bond is the cash series: its target is held as cash plus the bonds kept (never sold), and the cash
+pays for the purchases, the costs and the tax.
+
+Trades:
+    ETF, Crypto, Commodity   every asset is traded to its weight in the final allocation (class
+                             target x its inverse-volatility share), so the switch ends at the
+                             portfolio notebook 10 tested; assets within MIN_TRADE of it are left
+    amount_only (Stocks)     Project 2 decides the split, so only the class amount is traded: below
+                             target the euro amount is kept aside for it; above target the class
+                             excess is sold from stocks above their share, and from each at most
+                             its excess, so no stock is sold out
+Which lots a sale takes: lot by lot, the one whose sale costs the least estimated tax per euro (losses,
+then tax-free private lots, then the smallest taxed gain), among the lots each platform may sell next
+(the oldest first per asset and platform, as the law requires per account).
 
 Tax of the switch, for the calendar year it falls in:
     capital income   each platform offsets the switch's gains with its own loss pots, as a bank
@@ -15,9 +32,7 @@ A sale's gain is its proceeds after fee and spread, minus the cost including the
 for funds, the Vorabpauschalen already taxed. Fee per order and spread are per platform.
 
 Not traded: RealEstate, bonds (entered by hand, or listed ones the mapper puts in the class Bond)
-and positions the pipeline does not model. The class Bond is the cash series: its target is held
-as cash plus the bonds kept, and the cash pays for the purchases, the costs and the tax.
-Prices are those of the positions file.
+and positions the pipeline does not model. Prices are those of the positions file.
 """
 import warnings
 from dataclasses import dataclass
@@ -34,8 +49,10 @@ NOT_MODELLED = "Not modelled"
 QTY_TOL = 1e-4                        # the positions file truncates quantities to 4 decimals
 _UNITS_EPS = 1e-9                     # units below this count as zero
 _CENT = 0.005
-SALE_COLUMNS = ["Ticker", "Platform"] + KEY + ["Category", "Bought", "Units", "Gross_EUR", "Fee_EUR", "Spread_EUR",
-                                               "Proceeds_EUR", "Cost_EUR", "VAP_EUR", "Gain_EUR", "Pot", "Taxable_EUR"]
+ORDER_KEY = ["Platform", "Ticker"] + KEY
+LOT_COLUMNS = ORDER_KEY + ["Category", "Bought", "Units", "Gross_EUR", "Cost_EUR", "VAP_EUR", "Pot", "Share"]
+SALE_COLUMNS = ORDER_KEY + ["Category", "Bought", "Units", "Gross_EUR", "Fee_EUR", "Spread_EUR", "Proceeds_EUR",
+                            "Cost_EUR", "VAP_EUR", "Gain_EUR", "Pot", "Taxable_EUR"]
 
 
 # ---- inputs ---------------------------------------------------------------------------------
@@ -60,7 +77,7 @@ def check_lots(positions, lots):
 
 def classify_positions(positions, mapper, classes):
     """Role of every position in the switch:
-        traded  linked to a pipeline ticker outside RealEstate and Bond: sold or bought to its target
+        traded  linked to a pipeline ticker outside RealEstate and Bond: sold or bought for its class
         cash    uninvested broker cash: pays for the purchases, the costs and the tax
         kept    RealEstate, bonds (bonds_... or listed ones in the class Bond) and positions the
                 pipeline does not model: left as they are
@@ -99,66 +116,64 @@ def trading_costs(platforms, overrides, fee, spread):
     return costs.astype({"Fee_per_Order_EUR": float, "Spread": float})
 
 
-# ---- the plan -------------------------------------------------------------------------------
-@dataclass
-class SwitchPlan:
-    targets: pd.DataFrame     # per ticker: value now, target and trade (EUR)
-    orders: pd.DataFrame      # the trade list: one order per asset and platform, with fee and spread
-    sales: pd.DataFrame       # per lot sold: proceeds after costs, cost, gain and the amount taxed
-    taxes: pd.DataFrame       # per platform: taxable gains, income change, allowance to place, tax, pots after
-    cash: pd.DataFrame        # per platform: cash before, flows of the switch, cash after
-    classes: pd.DataFrame     # class weights now, in the final allocation and after the switch
-    summary: pd.Series        # totals
+# ---- sales and purchases of one class ---------------------------------------------------------
+def _tax_free(lot, today):
+    """A private sale (crypto, physical gold) after its holding period."""
+    regime = TAX_CATEGORIES[lot["Category"]][0]
+    return regime == "private" and today > lot["Bought"] + pd.DateOffset(years=HOLDING_YEARS[lot["Category"]])
 
 
-def _sell(amount, holdings, lots, today):
-    """Lots sold to raise `amount` EUR (at the positions' prices) of one ticker; holdings: its
-    positions (KEY, Price_EUR). Within a platform the oldest lots go first (FIFO, as the law
-    requires per account); across platforms, the one whose sale realizes the least taxable gain
-    per euro goes first. Costs are added per order afterwards (_with_costs)."""
-    def take(queue, price, units):
-        rows = []
-        for lot in queue:
-            if units <= _UNITS_EPS:
-                break
-            regime, pot, share = TAX_CATEGORIES[lot["Category"]]
-            n = min(lot["Units"], units)
-            years = HOLDING_YEARS.get(lot["Category"])
-            tax_free = regime == "private" and today > lot["Bought"] + pd.DateOffset(years=years)
-            rows.append({"Platform": lot["Platform"], "ISIN": lot["ISIN"], "Security Name": lot["Security Name"],
-                         "Category": lot["Category"], "Bought": lot["Bought"], "Units": n, "Gross_EUR": n * price,
-                         "Cost_EUR": n * lot["Unit_Cost_EUR"], "VAP_EUR": n * lot["VAP_per_Unit_EUR"],
-                         "Pot": "tax-free" if tax_free else pot, "Share": 0.0 if tax_free else share})
-            units -= n
-        return rows, units
+def _tax_per_euro(lot, today, settings):
+    """Estimated tax per euro of selling this lot at its price: 0 for a private lot past its holding
+    period; else the taxed share of the gain at the flat rate (capital income) or at the personal
+    rate (private sales), negative for a loss. Used only to order the lots."""
+    regime, _, share = TAX_CATEGORIES[lot["Category"]]
+    if _tax_free(lot, today):
+        return 0.0
+    rate = settings.personal_rate if regime == "private" else settings.capital_gains_rate
+    return rate * share * (1.0 - (lot["Unit_Cost_EUR"] + lot["VAP_per_Unit_EUR"]) / lot["Price_EUR"])
 
-    queues = []
-    for h in holdings.to_dict("records"):
-        mine = lots[(lots["ISIN"] == h["ISIN"]) & (lots["Security Name"] == h["Security Name"])]
-        for _, queue in mine.groupby("Platform"):
-            queues.append((queue.sort_values("Bought", kind="stable").to_dict("records"), h["Price_EUR"]))
 
-    def taxable_per_euro(q):
-        queue, price = q
-        rows, _ = take(queue, price, min(amount / price, sum(lot["Units"] for lot in queue)))
-        taxable = sum(r["Share"] * (r["Gross_EUR"] - r["Cost_EUR"] - r["VAP_EUR"]) for r in rows)
-        return taxable / max(sum(r["Gross_EUR"] for r in rows), 1e-12)
-
+def _sell(amount, queues, excess, today, settings):
+    """Lots sold to raise `amount` EUR (at the positions' prices) from one class. queues: one list per
+    asset and platform, its lots oldest first; excess: EUR per ticker above its share of the class
+    target, the most that may be sold of it. Lot by lot, among the queues whose asset still has
+    excess left, the one whose next lot costs the least estimated tax per euro is sold from (first
+    in, first out within each queue). Costs are added per order afterwards (_with_costs)."""
+    queues = [[dict(lot) for lot in queue] for queue in queues]
+    excess = excess.to_dict()
     rows, left = [], amount
-    for queue, price in sorted(queues, key=taxable_per_euro):
-        if left <= _CENT:
-            break
-        sold, units_left = take(queue, price, left / price)
-        rows += sold
-        left = max(units_left, 0.0) * price
-    assert left <= 0.01, f"cannot sell {amount:,.2f} EUR: the lots hold {amount - left:,.2f} EUR"
+    while left > _CENT:
+        open_queues = [q for q in queues if q and excess.get(q[0]["Ticker"], 0.0) > _CENT]
+        assert open_queues, f"cannot sell {amount:,.2f} EUR: the class holds {amount - left:,.2f} EUR above its shares"
+        queue = min(open_queues, key=lambda q: _tax_per_euro(q[0], today, settings))
+        lot = queue[0]
+        units = min(lot["Units"], min(left, excess[lot["Ticker"]]) / lot["Price_EUR"])
+        _, pot, share = TAX_CATEGORIES[lot["Category"]]
+        tax_free = _tax_free(lot, today)
+        rows.append({"Platform": lot["Platform"], "Ticker": lot["Ticker"], "ISIN": lot["ISIN"],
+                     "Security Name": lot["Security Name"], "Category": lot["Category"], "Bought": lot["Bought"],
+                     "Units": units, "Gross_EUR": units * lot["Price_EUR"], "Cost_EUR": units * lot["Unit_Cost_EUR"],
+                     "VAP_EUR": units * lot["VAP_per_Unit_EUR"], "Pot": "tax-free" if tax_free else pot,
+                     "Share": 0.0 if tax_free else share})
+        left -= units * lot["Price_EUR"]
+        excess[lot["Ticker"]] -= units * lot["Price_EUR"]
+        lot["Units"] -= units
+        if lot["Units"] <= _UNITS_EPS:
+            queue.pop(0)
     return rows
+
+
+def _excess(class_target, shares, current):
+    """EUR per ticker held above its share of the class target: what a sale may take from it."""
+    held = current.reindex(shares.index, fill_value=0.0)
+    return (held - shares * class_target).clip(lower=0.0)
 
 
 def _with_costs(sales, costs):
     """Each sale order's fee and spread, shared over its lots by value; then proceeds, gain and
     taxable amount per lot."""
-    order = sales.groupby(["Platform", "Ticker"] + KEY)["Gross_EUR"].transform("sum")
+    order = sales.groupby(ORDER_KEY)["Gross_EUR"].transform("sum")
     platform = costs.loc[sales["Platform"]]
     weight = (sales["Gross_EUR"] / order.where(order > 0, 1.0)).to_numpy()
     fee = platform["Fee_per_Order_EUR"].to_numpy() * weight
@@ -170,6 +185,7 @@ def _with_costs(sales, costs):
     return out[SALE_COLUMNS]
 
 
+# ---- tax of the switch ------------------------------------------------------------------------
 def switch_taxes(sales, state, settings):
     """Tax of the switch for the year it falls in (state: tax_history.TaxYear). Per platform: the
     switch's taxable stock and other gains, offset with the platform's pots and the income it has
@@ -207,20 +223,33 @@ def switch_taxes(sales, state, settings):
     return table, tax, private_tax
 
 
-def switch_plan(positions, lots, weights, classes, costs, state, settings, names, today, min_trade, max_iter=50):
-    """Orders from today's holdings to the target weights, with their costs and tax.
+# ---- the plan -------------------------------------------------------------------------------
+@dataclass
+class SwitchPlan:
+    classes: pd.DataFrame     # per class: value now, target, sold, bought, kept for purchases, after (EUR); weights
+    assets: pd.DataFrame      # per traded asset: value now, sold, bought, value after (EUR)
+    orders: pd.DataFrame      # the trade list: one order per asset and platform, with fee and spread
+    sales: pd.DataFrame       # per lot sold: proceeds after costs, cost, gain and the amount taxed
+    taxes: pd.DataFrame       # per platform: taxable gains, income change, allowance to place, tax, pots after
+    cash: pd.DataFrame        # per platform: cash before, flows of the switch, cash after
+    summary: pd.Series        # totals
+
+
+def switch_plan(positions, lots, weights, classes, costs, state, settings, names, today, min_trade,
+                amount_only=("Stocks",), max_iter=50):
+    """Orders from today's holdings to notebook 10's final allocation, with their costs and tax.
 
     positions: classify_positions output; lots: the replay's open lots with the positions' KEY;
-    weights: target weight per ticker (final allocation of notebook 10); classes: asset class per
-    ticker; costs: trading_costs; state: tax_history.TaxYear; settings: TaxSettings; names:
-    ticker_names; today: trade date (holding periods count to it); min_trade: smallest trade (EUR).
+    weights: weight per ticker (final allocation of notebook 10: class weight x inverse-volatility
+    share); classes: asset class per ticker; costs: trading_costs; state: tax_history.TaxYear;
+    settings: TaxSettings; names: ticker_names; today: trade date (holding periods count to it);
+    min_trade: smallest trade per asset, order and class amount (EUR); amount_only: classes whose
+    split Project 2 decides: only their class amount is traded (kept aside from the cash when below
+    target, sold from the members above their share when above it); every other class is traded
+    asset by asset to the final allocation's weights.
 
-    RealEstate stays as it is. The rest of the modelled value, after the costs and the tax, is split
-    by the target weights outside RealEstate: the class Bond's share is held as cash plus the bonds
-    kept (they are not sold), the other tickers are sold or bought to their targets. Holdings are
-    the lots, valued at the positions' prices. Trades below min_trade are skipped. The costs depend
-    on the trades and the trades on the money the costs leave, so the plan is solved as a short
-    fixed point, like a rebalance in notebook 10."""
+    The costs depend on the trades and the trades on the money the costs leave, so the plan is
+    solved as a short fixed point, like a rebalance in notebook 10."""
     pos = positions.assign(Price_EUR=positions["Current Price (EUR)"])
     traded = pos[pos["Role"] == "traded"]
     held = lots.merge(traded[KEY + ["Ticker", "Price_EUR"]], on=KEY)
@@ -236,19 +265,49 @@ def switch_plan(positions, lots, weights, classes, costs, state, settings, names
     modelled = real_estate + kept_bonds + cash_before.sum() + current.sum()
 
     w = weights.reindex(classes.index).fillna(0.0)
-    free = w[classes != "RealEstate"]
-    bond = (classes[free.index] == "Bond").to_numpy()
-    assert free[~bond].sum() > 0, "the final allocation holds nothing outside RealEstate and Bond"
-    bond_share = float(free[bond].sum() / free.sum())
-    asset_w = free[~bond] / free[~bond].sum()
+    class_w = w.groupby(classes).sum()
+    free_w = class_w.drop("RealEstate", errors="ignore")
+    moved = free_w.index.drop("Bond", errors="ignore")                    # the classes that are traded
+    assert free_w[moved].sum() > 0, "the final allocation holds nothing outside RealEstate and Bond"
+    shares = (w / w.groupby(classes).transform("sum")).fillna(0.0)       # split inside each class (0: class sold out)
+    now = current.groupby(classes.reindex(current.index)).sum().reindex(moved, fill_value=0.0)
 
+    # each class's lots, one queue per asset and platform, oldest first
+    lots_by_class = held.sort_values("Bought", kind="stable").assign(Asset_Class=lambda d: d["Ticker"].map(classes))
+    queues = {c: [q.to_dict("records") for _, q in g.groupby(["Platform", "Ticker"] + KEY, sort=False)]
+              for c, g in lots_by_class.groupby("Asset_Class")}
     # purchases: on the platform holding most units of the asset, else your choice (ANY)
-    units_by = held.groupby(["Ticker", "Platform"] + KEY)["Units"].sum().reset_index()
-    home = units_by.sort_values("Units").drop_duplicates("Ticker", keep="last").set_index("Ticker")
+    home = (held.groupby(["Ticker", "Platform"] + KEY)["Units"].sum().reset_index()
+            .sort_values("Units").drop_duplicates("Ticker", keep="last").set_index("Ticker"))
     price = held.drop_duplicates("Ticker").set_index("Ticker")["Price_EUR"]
 
+    def plan_for(cost):
+        free_value = modelled - real_estate - cost
+        bond_target = max(free_value * free_w.get("Bond", 0.0) / free_w.sum(), kept_bonds)
+        target = free_w[moved] / free_w[moved].sum() * (free_value - bond_target)
+        rows, buys, reserve = [], [], 0.0
+        for c in moved:
+            split = shares[classes == c]
+            if c in amount_only:          # the class amount only: kept aside below target, sold above it
+                gap = target[c] - now[c]
+                if gap >= min_trade:
+                    reserve += gap
+                elif gap <= -min_trade:
+                    rows += _sell(-gap, queues.get(c, []), _excess(target[c], split, current), today, settings)
+                continue
+            diff = split * target[c] - current.reindex(split.index, fill_value=0.0)   # each asset to its weight
+            for ticker, amount in diff[diff <= -min_trade].items():
+                mine = [q for q in queues.get(c, []) if q[0]["Ticker"] == ticker]
+                rows += _sell(-amount, mine, pd.Series({ticker: -amount}), today, settings)
+            buys.append(diff[diff >= min_trade])
+        sales = pd.DataFrame(rows, columns=LOT_COLUMNS)
+        small = sales.groupby(ORDER_KEY)["Gross_EUR"].transform("sum") < min_trade
+        sales = _with_costs(sales[~small], costs) if (~small).any() else pd.DataFrame(columns=SALE_COLUMNS)
+        buys = pd.concat(buys) if buys else pd.Series(dtype=float)
+        return bond_target, target, sales, buys, reserve
+
     def orders_for(sales, buys):
-        sells = (sales.groupby(["Platform", "Ticker"] + KEY, as_index=False)
+        sells = (sales.groupby(ORDER_KEY, as_index=False)
                  .agg(Units=("Units", "sum"), Amount_EUR=("Gross_EUR", "sum"), Fee_EUR=("Fee_EUR", "sum"),
                       Spread_EUR=("Spread_EUR", "sum")).assign(Side="Sell"))
         where = home.reindex(buys.index)
@@ -263,26 +322,14 @@ def switch_plan(positions, lots, weights, classes, costs, state, settings, names
                                   "Spread_EUR": c["Spread"].to_numpy() * buys.to_numpy()})
         numbers = ["Units", "Amount_EUR", "Fee_EUR", "Spread_EUR"]
         orders = pd.concat([sells, purchases], ignore_index=True)
-        return orders[["Side", "Platform", "Ticker"] + KEY + numbers].astype(dict.fromkeys(numbers, float))
-
-    def plan_for(cost):
-        investable = modelled - real_estate - cost
-        bond_target = max(bond_share * investable, kept_bonds)
-        target = asset_w * (investable - bond_target)
-        trade = target.sub(current, fill_value=0.0)
-        trade[trade.abs() < min_trade] = 0.0
-        rows = [dict(r, Ticker=t) for t, amount in (-trade[trade < 0]).items()
-                for r in _sell(amount, traded[traded["Ticker"] == t], held, today)]
-        sales = _with_costs(pd.DataFrame(rows), costs) if rows else pd.DataFrame(columns=SALE_COLUMNS)
-        return bond_target, target, trade, sales
+        return orders[["Side"] + ORDER_KEY + numbers].astype(dict.fromkeys(numbers, float))
 
     def total_cost(orders, tax, private_tax):
         return float(orders["Fee_EUR"].sum() + orders["Spread_EUR"].sum()) + tax + private_tax
 
     cost, settled = 0.0, False
     for _ in range(max_iter):
-        bond_target, target, trade, sales = plan_for(cost)
-        buys = trade[trade > 0]
+        bond_target, target, sales, buys, reserve = plan_for(cost)
         orders = orders_for(sales, buys)
         taxes, tax, private_tax = switch_taxes(sales, state, settings)
         new_cost = total_cost(orders, tax, private_tax)
@@ -294,16 +341,16 @@ def switch_plan(positions, lots, weights, classes, costs, state, settings, names
                       f"absorbs the difference", stacklevel=2)
 
     # skipped small trades leave the cash a little off target; purchases never spend more than there is
-    sold_net = float(sales["Proceeds_EUR"].sum()) if len(sales) else 0.0
+    sold_net = float(sales["Proceeds_EUR"].sum())
     bought = orders.loc[orders["Side"] == "Buy"]
-    free_cash = cash_before.sum() + sold_net - float((bought["Amount_EUR"] + bought["Fee_EUR"]
-                                                       + bought["Spread_EUR"]).sum()) - tax - private_tax
+    free_cash = cash_before.sum() + sold_net - reserve - tax - private_tax \
+        - float((bought["Amount_EUR"] + bought["Fee_EUR"] + bought["Spread_EUR"]).sum())
     if free_cash < -_CENT:
         rates = costs.loc[bought["Platform"]]
-        outlay = float((bought["Amount_EUR"].to_numpy() * (1 + rates["Spread"]).to_numpy()).sum())
+        outlay = float((bought["Amount_EUR"].to_numpy() * (1 + rates["Spread"]).to_numpy()).sum()) + reserve
         assert outlay > -free_cash, "the cash does not cover the costs of the switch: lower min_trade"
-        buys = buys * (1 + free_cash / outlay)
-        trade.loc[buys.index] = buys
+        scale = 1 + free_cash / outlay
+        buys, reserve = buys * scale, reserve * scale
         orders = orders_for(sales, buys)
         cost = total_cost(orders, tax, private_tax)
 
@@ -313,33 +360,53 @@ def switch_plan(positions, lots, weights, classes, costs, state, settings, names
                          "Fees_EUR": orders.groupby("Platform")["Fee_EUR"].sum(),
                          "Spread_EUR": orders.groupby("Platform")["Spread_EUR"].sum(),
                          "Tax_EUR": taxes["Tax_EUR"]}).fillna(0.0)
+    cash["Kept_for_Purchases_EUR"] = 0.0
+    if reserve > 0:                                            # the amount_only classes' money: platform of your choice
+        if ANY not in cash.index:
+            cash.loc[ANY] = 0.0
+        cash.loc[ANY, "Kept_for_Purchases_EUR"] = reserve
     cash = cash.reindex(list(platforms) + ([ANY] if ANY in cash.index else []))
     cash["Cash_After_EUR"] = cash["Cash_Before_EUR"] + cash["Sales_EUR"] - cash["Purchases_EUR"] \
-        - cash["Fees_EUR"] - cash["Spread_EUR"] - cash["Tax_EUR"]
+        - cash["Fees_EUR"] - cash["Spread_EUR"] - cash["Tax_EUR"] - cash["Kept_for_Purchases_EUR"]
     cash.index.name = "Platform"
     cash_after = float(cash["Cash_After_EUR"].sum())
 
+    # per asset and per class: now, trades, after (the amount_only classes' money counted as invested)
+    sold = sales.groupby("Ticker")["Gross_EUR"].sum() if len(sales) else pd.Series(dtype=float)
+    tickers = current.index.union(buys.index)
     name_of = held.drop_duplicates("Ticker").set_index("Ticker")["Security Name"].combine_first(names["Security Name"])
-    targets = pd.DataFrame({"Security_Name": name_of.reindex(trade.index), "Asset_Class": classes.reindex(trade.index),
-                            "Current_EUR": current.reindex(trade.index).fillna(0.0),
-                            "Target_EUR": target.reindex(trade.index).fillna(0.0), "Trade_EUR": trade})
-    targets = targets[(targets["Current_EUR"] > 0) | (targets["Target_EUR"] > 0)].sort_values("Trade_EUR")
-    targets.index.name = "Ticker"
+    assets = pd.DataFrame({"Security_Name": name_of.reindex(tickers), "Asset_Class": classes.reindex(tickers),
+                           "Current_EUR": current.reindex(tickers, fill_value=0.0),
+                           "Sold_EUR": sold.reindex(tickers, fill_value=0.0),
+                           "Bought_EUR": buys.reindex(tickers, fill_value=0.0)})
+    assets["After_EUR"] = assets["Current_EUR"] - assets["Sold_EUR"] + assets["Bought_EUR"]
+    assets = assets.sort_values(["Asset_Class", "Current_EUR"], ascending=[True, False])
+    assets.index.name = "Ticker"
 
-    after_traded = current.add(trade, fill_value=0.0)
-    now = current.groupby(classes.reindex(current.index)).sum().add(
-        pd.Series({"RealEstate": real_estate, "Bond": kept_bonds + cash_before.sum()}), fill_value=0.0)
-    after = after_traded.groupby(classes.reindex(after_traded.index)).sum().add(
-        pd.Series({"RealEstate": real_estate, "Bond": kept_bonds + cash_after - private_tax}), fill_value=0.0)
-    class_table = pd.DataFrame({"Now": now / now.sum(), "Target": w.groupby(classes).sum(),
-                                "After": after / after.sum()}).fillna(0.0)
+    by_class = lambda col: assets.groupby("Asset_Class")[col].sum().reindex(moved, fill_value=0.0)
+    kept_for = pd.Series(0.0, index=moved)
+    if reserve > 0:
+        gaps = (target - now).reindex([c for c in amount_only if c in moved]).clip(lower=0.0)
+        gaps = gaps[gaps >= min_trade]
+        kept_for[gaps.index] = reserve * gaps / gaps.sum()
+    class_eur = pd.DataFrame({"Now_EUR": now, "Target_EUR": target, "Sold_EUR": by_class("Sold_EUR"),
+                              "Bought_EUR": by_class("Bought_EUR"), "Kept_for_Purchases_EUR": kept_for})
+    class_eur["After_EUR"] = (class_eur["Now_EUR"] - class_eur["Sold_EUR"] + class_eur["Bought_EUR"]
+                              + class_eur["Kept_for_Purchases_EUR"])
+    no_trade = [np.nan] * 3                                   # Bond pays for everything, RealEstate is not traded
+    class_eur.loc["Bond"] = [kept_bonds + cash_before.sum(), bond_target, *no_trade, kept_bonds + cash_after - private_tax]
+    class_eur.loc["RealEstate"] = [real_estate, real_estate, *no_trade, real_estate]
+    class_table = class_eur.assign(Now=class_eur["Now_EUR"] / class_eur["Now_EUR"].sum(),
+                                   Target=class_w.reindex(class_eur.index).fillna(0.0),
+                                   After=class_eur["After_EUR"] / class_eur["After_EUR"].sum()).sort_index()
     class_table.index.name = "Asset_Class"
 
     change = float(taxes["Income_Change_EUR"].sum())
     left_after = max(0.0, state.allowance - state.capital_so_far - change)
     summary = pd.Series({
         "Modelled_Value_EUR": modelled, "Orders": len(orders),
-        "Sales_EUR": float(sales["Gross_EUR"].sum()) if len(sales) else 0.0, "Purchases_EUR": float(buys.sum()),
+        "Sales_EUR": float(sales["Gross_EUR"].sum()), "Purchases_EUR": float(buys.sum()),
+        "Kept_for_Purchases_EUR": reserve,
         "Fees_EUR": float(orders["Fee_EUR"].sum()), "Spread_EUR": float(orders["Spread_EUR"].sum()),
         "Tax_Capital_Income_EUR": tax, "Tax_Private_Sales_EUR": private_tax,
         "Total_Cost_EUR": cost, "Cost_Percent_of_Value": 100 * cost / modelled,
@@ -347,7 +414,7 @@ def switch_plan(positions, lots, weights, classes, costs, state, settings, names
         "Allowance_Used_by_Switch_EUR": state.allowance_left - left_after,
         "Cash_Before_EUR": float(cash_before.sum()), "Cash_After_EUR": cash_after,
         "Cash_Target_EUR": bond_target - kept_bonds})
-    return SwitchPlan(targets, orders, sales, taxes, cash, class_table, summary)
+    return SwitchPlan(class_table, assets, orders, sales, taxes, cash, summary)
 
 
 def break_even_years(value, fees_and_spread, tax, advantages):

@@ -197,8 +197,39 @@ def extract_data_from_searchable_pdf(file_path):
 
 
 # for source b
+# Only two kinds of source B files are parsed: contract notes (buy / sell) and corporate actions (dividends).
+# File names come in two styles, '2026-01-31-Contract-note-<ISIN>.pdf' (older) and
+# '<ID>_2026-01-31 Contract note <ISIN>.pdf' (newer); every other file (e.g. Cost information) is not parsed.
+# trade line, e.g. 'Buy <name> 20.00 pc. 1,234.50 EUR 24,690.00 EUR': name (may contain digits), quantity, price, currency
+SOURCE_B_TRADE = re.compile(r"\b(Buy|Sell)\s+(.+?)\s+([\d.,]+)\s+pc\.\s+([\d.,]+)\s+([A-Z]{3})\b")
+# dividend line, e.g. '<booking date><value date> Credit 0.25 EUR 5 1.25 EUR': per share, entitled quantity, total
+SOURCE_B_CREDIT = re.compile(r"\bCredit\s+([\d.,]+)\s+[A-Z]{3}\s+([\d.,]+)\s+(-?[\d.,]+)\s+[A-Z]{3}")
+
+
+def source_b_kind(filename):
+    """'contract_note', 'corporate_action' or None (not parsed) from a source B file name.
+    '-', '_' and spaces between words count as the same, so old and new file names both work."""
+    name = re.sub(r"[\s_-]+", " ", filename).lower()
+    if "contract note" in name:
+        return "contract_note"
+    if "corporate action" in name:
+        return "corporate_action"
+    return None
+
+
+def _b_number(val):
+    """Float from a source B number; these documents write ',' as thousands separator ('1,234.50')."""
+    return float(val.replace(",", ""))
+
+
 def extract_source_b(file_path, text):
-    lines = text.split('\n')
+    """One record from the first page of a source B contract note or corporate-actions file.
+
+    The file kind decides what is read: a contract note only as a buy / sell, a corporate action only
+    as a dividend (a sell's 'Credit' line is the sale proceeds, not a dividend). Date and ISIN come from
+    the file name. Quantity and price keep their decimals (fractional shares); money is rounded to cents.
+    A file whose trade or credit line is not found keeps type 'UnknownType', so it can be spotted."""
+    kind = source_b_kind(file_path.name)
     data = {
         "file_original": file_path.name,
         "date": "00.00.0000",
@@ -213,70 +244,50 @@ def extract_source_b(file_path, text):
         "dividend_after_taxes": "0.00"
     }
 
-    # 1. Extract Date and ISIN from filename (Format: YYYY-MM-DD-Type-ISIN)
+    # 1. Date and ISIN from the file name ('YYYY-MM-DD' followed later by the ISIN, both name styles)
     file_match = re.search(r"(\d{4}-\d{2}-\d{2}).*?([A-Z]{2}[A-Z0-9]{10})", file_path.name)
     if file_match:
         data['date'] = file_match.group(1)
         data['isin'] = file_match.group(2)
 
-    for line in lines:
+    for line in text.split('\n'):
         line = line.strip()
-        if not line:
-            continue
 
-        # --- 2. EXTRACT SECURITY NAME (Corporate Action/Dividend Layout) ---
-        if "Entitled security" in line:
-            name_match = re.search(r"Entitled security\s+(.*)", line, re.I)
-            if name_match:
-                data['security_name'] = name_match.group(1).strip().replace(" ", "_")
+        # 2. CONTRACT NOTE: the first trade line gives type, name, quantity, price and currency
+        if kind == "contract_note":
+            trade = SOURCE_B_TRADE.search(line)
+            if trade and data['type'] == "UnknownType":
+                data['type'] = trade.group(1).lower()
+                data['security_name'] = trade.group(2).strip().replace(" ", "_")
+                data['quantity'] = round(_b_number(trade.group(3)), 8)
+                data['price'] = round(_b_number(trade.group(4)), 6)
+                data['currency'] = trade.group(5)
 
-        # --- LAYOUT 1: Buy/Sell  ---
-        if any(kw in line for kw in ["Buy", "Sell"]):
-            data['type'] = "buy" if "Buy" in line else "sell"
-            
-            # 1. Extract Security Name
-            name_regex = re.search(r"(?:Buy|Sell)\s+(.*?)\s+\d", line)
-            if name_regex and data['security_name'] == "Unknown":
-                data['security_name'] = name_regex.group(1).strip().replace(" ", "_")
-            
-            # 2. Extract Numbers (Quantity and Price)
-            nums = re.findall(r"\d+[\.,]\d+", line)
-            if len(nums) >= 2:
-                data['quantity'] = clean_decimal(nums[0])
-                data['price'] = clean_decimal(nums[1])
-            
-            # 3. Extract Currency
-            # This looks for 3 uppercase letters that follow a space and a digit
-            # OR are at the very end of the line, avoiding words in the name.
-            curr_match = re.search(r"\d\s+([A-Z]{3})(?:\s|$)", line)
-            if curr_match: 
-                data['currency'] = curr_match.group(1)
+            fee = re.search(r"Order fees\s+[+-]?([\d.,]+)", line)
+            if fee:
+                data['broker_fee'] = f"{_b_number(fee.group(1)):.2f}"
 
-        # --- 4. LAYOUT 2: Dividends ---
-        if "Credit" in line and "EUR" in line:
-            data['type'] = "dividend"
-            # Pattern: Date Credit [Price] EUR [Qty] [Total] EUR
-            nums = re.findall(r"[\d,.]+", line)
-            if len(nums) >= 4:
-                # We prioritize the structure: Price (idx 1), Quantity (idx 2)
-                data['price'] = clean_decimal(nums[1])    
-                data['quantity'] = clean_decimal(nums[2]) 
+        # 3. CORPORATE ACTION: name, then the credit line (per share, quantity) and the total after taxes
+        if kind == "corporate_action":
+            name = re.search(r"Entitled security\s+(.*)", line)
+            if name:
+                data['security_name'] = name.group(1).strip().replace(" ", "_")
 
-        # --- 5. GLOBAL FIELDS (Fees and Taxes) ---
+            credit = SOURCE_B_CREDIT.search(line)
+            if credit:
+                data['type'] = "dividend"
+                data['price'] = round(_b_number(credit.group(1)), 6)
+                data['quantity'] = round(_b_number(credit.group(2)), 8)
+
+            total = re.match(r"Total\s+(-?[\d.,]+)\s+[A-Z]{3}", line)
+            if total and data['type'] == "dividend":
+                data['dividend_after_taxes'] = f"{_b_number(total.group(1)):.2f}"
+
+        # 4. TAXES (both kinds)
         if "Taxes" in line:
-            tax_match = re.search(r"(-?[\d,.]+)", line)
-            if tax_match:
-                data['tax_withheld'] = f"{abs(float(clean_decimal(tax_match.group(1)))):.2f}"
-
-        if "Total" in line and data['type'] == "dividend":
-            total_match = re.search(r"([\d,.]+)", line)
-            if total_match:
-                data['dividend_after_taxes'] = clean_decimal(total_match.group(1))
-
-        if "Order fees" in line:
-            fee_match = re.search(r"[\d,.]+", line)
-            if fee_match: 
-                data['broker_fee'] = clean_decimal(fee_match.group(0))
+            tax = re.search(r"(-?[\d.,]+)\s+[A-Z]{3}", line)
+            if tax:
+                data['tax_withheld'] = f"{abs(_b_number(tax.group(1))):.2f}"
 
     return data
 

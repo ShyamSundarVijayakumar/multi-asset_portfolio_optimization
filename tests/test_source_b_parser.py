@@ -1,17 +1,13 @@
 """Tests for the Source B parser: source_b_kind, extract_source_b and check_source_b.
 
 The page texts are made up in the layout of the broker's documents and hold no real account data.
-Run from the project root:  python tests/test_source_b_parser.py   (pytest also finds these tests)
+Run from the project root:  python tests/test_source_b_source_b.py   (pytest also finds these tests)
 """
-import importlib.util
+import sys
 from pathlib import Path
 
-# load the one parser.py under src by its path, so the tests work however src is organised
-_found = list((Path(__file__).resolve().parents[1] / "src").rglob("parser.py"))
-assert len(_found) == 1, f"expected exactly one parser.py under src, found {_found}"
-_spec = importlib.util.spec_from_file_location("source_b_parser", _found[0])
-parser = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(parser)
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))   # project root, so 'src' imports as in the notebooks
+from src.data.parsers import source_b
 
 OLD_NAME = "2026-01-31-Contract-note-DE0000000001.pdf"
 NEW_NAME = "AB12C34_2026-01-31 Contract note DE0000000001.pdf"
@@ -24,16 +20,16 @@ DIVIDEND_HEADER = ["Dividend", "Entitled security Sample Dividend AG",
 def parse(file_name, *lines):
     """Record and check problems for a page made of the given lines."""
     text = "\n".join(lines)
-    record = parser.extract_source_b(Path(file_name), text)
-    return record, parser.check_source_b(record, text)
+    record = source_b.extract_source_b(Path(file_name), text)
+    return record, source_b.check_source_b(record, text)
 
 
 def test_file_kinds_in_both_name_styles():
-    assert parser.source_b_kind(OLD_NAME) == "contract_note"
-    assert parser.source_b_kind(NEW_NAME) == "contract_note"
-    assert parser.source_b_kind(DIVIDEND_NAME) == "corporate_action"
-    assert parser.source_b_kind("AB12C34_2026-04-15 Corporate actions DE0000000002.pdf") == "corporate_action"
-    assert parser.source_b_kind("AB12C34_2026-01-31 Cost information DE0000000001.pdf") is None
+    assert source_b.source_b_kind(OLD_NAME) == "contract_note"
+    assert source_b.source_b_kind(NEW_NAME) == "contract_note"
+    assert source_b.source_b_kind(DIVIDEND_NAME) == "corporate_action"
+    assert source_b.source_b_kind("AB12C34_2026-04-15 Corporate actions DE0000000002.pdf") == "corporate_action"
+    assert source_b.source_b_kind("AB12C34_2026-01-31 Cost information DE0000000001.pdf") is None
 
 
 def test_buy_without_fees():
@@ -113,7 +109,7 @@ def test_check_flags_a_misread_price():
     lines = [*HEADER, "Buy Small Cap Co 15.00 pc. 3.120 EUR 46.80 EUR", "Order fees +0.99 EUR", "Debit 47.79 EUR"]
     record, _ = parse(NEW_NAME, *lines)
     record["price"] = 0.312   # as if a digit had been lost while reading
-    problems = parser.check_source_b(record, "\n".join(lines))
+    problems = source_b.check_source_b(record, "\n".join(lines))
     assert len(problems) == 1 and problems[0].startswith("quantity x price")
 
 

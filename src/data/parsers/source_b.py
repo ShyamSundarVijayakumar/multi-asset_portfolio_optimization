@@ -16,6 +16,10 @@ SOURCE_B_CREDIT = re.compile(r"\bCredit\s+([\d.,]+)\s+([A-Z]{3})\s+([\d.,]+)\s+(
 SOURCE_B_FINAL = re.compile(r"(Total|Debit|Credit)\s+([\d.,]+)\s+([A-Z]{3})$")
 # tax lines, added up: German taxes ('Taxes -0.33 EUR') and foreign withholding tax ('Foreign withholding tax -0.68 EUR')
 SOURCE_B_TAX = re.compile(r"(Taxes|Foreign withholding tax)\s+(-?[\d.,]+)\s+[A-Z]{3}$")
+# execution line of a contract note, e.g. 'Execution 30.12.2025 12:44:18 Exchange ID 1234': the trade date
+SOURCE_B_EXECUTION = re.compile(r"\bExecution\s+(\d{2}\.\d{2}\.\d{4})\b")
+# dates in front of a dividend's credit line, e.g. '15.04.202616.04.2026 Credit': booking date, then value date
+SOURCE_B_CREDIT_DATES = re.compile(r"(\d{2}\.\d{2}\.\d{4})\s*(\d{2}\.\d{2}\.\d{4})?\s*Credit\b")
 
 
 def source_b_kind(filename):
@@ -34,14 +38,22 @@ def _b_number(val):
     return float(val.replace(",", ""))
 
 
+def _b_date(val):
+    """'15.04.2026' -> '2026-04-15', the date format of this source's records."""
+    day, month, year = val.split(".")
+    return f"{year}-{month}-{day}"
+
+
 def extract_source_b(file_path, text):
     """One record from the first page of a source B contract note or corporate-actions file.
 
     The file kind decides what is read: a contract note only as a buy / sell, a corporate action only
-    as a dividend (a sell's 'Credit' line is the sale proceeds, not a dividend). Date and ISIN come from
-    the file name. Quantity and price keep their decimals (fractional shares); money is rounded to cents.
-    Tax lines are added up. A dividend paid in a foreign currency gets its price in EUR (gross amount in EUR /
-    quantity). A file whose trade or credit line is not found keeps type 'UnknownType', so it can be spotted."""
+    as a dividend (a sell's 'Credit' line is the sale proceeds, not a dividend). The date is the trade's
+    execution date or the dividend's value (payment) date, as printed in the document; the ISIN comes from
+    the file name, and so does the date when the document has none. Quantity and price keep their decimals
+    (fractional shares); money is rounded to cents. Tax lines are added up. A dividend paid in a foreign
+    currency gets its price in EUR (gross amount in EUR / quantity). A file whose trade or credit line is not
+    found keeps type 'UnknownType', so it can be spotted."""
     kind = source_b_kind(file_path.name)
     data = {
         "file_original": file_path.name,
@@ -57,7 +69,8 @@ def extract_source_b(file_path, text):
         "dividend_after_taxes": "0.00"
     }
 
-    # 1. Date and ISIN from the file name ('YYYY-MM-DD' followed later by the ISIN, both name styles)
+    # 1. ISIN and a first date from the file name ('YYYY-MM-DD' followed later by the ISIN, both name styles);
+    # the date printed in the document replaces that date below
     file_match = re.search(r"(\d{4}-\d{2}-\d{2}).*?([A-Z]{2}[A-Z0-9]{10})", file_path.name)
     if file_match:
         data['date'] = file_match.group(1)
@@ -67,8 +80,13 @@ def extract_source_b(file_path, text):
     for line in text.split('\n'):
         line = line.strip()
 
-        # 2. CONTRACT NOTE: the first trade line gives type, name, quantity, price and currency
+        # 2. CONTRACT NOTE: the first trade line gives type, name, quantity, price and currency;
+        # the execution line gives the date
         if kind == "contract_note":
+            execution = SOURCE_B_EXECUTION.search(line)
+            if execution:
+                data['date'] = _b_date(execution.group(1))
+
             trade = SOURCE_B_TRADE.search(line)
             if trade and data['type'] == "UnknownType":
                 data['type'] = trade.group(1).lower()
@@ -81,7 +99,7 @@ def extract_source_b(file_path, text):
             if fee:
                 data['broker_fee'] = f"{_b_number(fee.group(1)):.2f}"
 
-        # 3. CORPORATE ACTION: name, then the credit line (per share, quantity) and the total after taxes
+        # 3. CORPORATE ACTION: name, then the credit line (value date, per share, quantity) and the total after taxes
         if kind == "corporate_action":
             name = re.search(r"Entitled security\s+(.*)", line)
             if name:
@@ -90,6 +108,9 @@ def extract_source_b(file_path, text):
             credit = SOURCE_B_CREDIT.search(line)
             if credit:
                 data['type'] = "dividend"
+                dates = SOURCE_B_CREDIT_DATES.search(line)
+                if dates:
+                    data['date'] = _b_date(dates.group(2) or dates.group(1))
                 data['quantity'] = round(_b_number(credit.group(3)), 8)
                 per_share = _b_number(credit.group(1))
                 if credit.group(2) != credit.group(5) and data['quantity']:   # e.g. '3.75 DKK ... 2.51 EUR'
@@ -117,8 +138,9 @@ def check_source_b(record, text):
     the Debit / Credit / Total line. Dividends: amount per share x quantity = gross amount, and gross
     amount - taxes = Total. A cost or tax line the parser does not read therefore shows up as a problem.
     A contract note without a trade line is a problem; a corporate action without a dividend line is not
-    (e.g. a split). Amounts in different currencies are not compared; quantity x price may differ from
-    the amount by 1 %, because the document rounds the printed price."""
+    (e.g. a split). A trade without an execution date or a dividend without a value date is a problem too,
+    as the record would then carry the file name's date. Amounts in different currencies are not compared;
+    quantity x price may differ from the amount by 1 %, because the document rounds the printed price."""
     lines = [line.strip() for line in text.split('\n')]
     record_type = record['type']
     if record_type == "UnknownType":
@@ -136,6 +158,8 @@ def check_source_b(record, text):
         trade = next((m for m in map(SOURCE_B_TRADE.search, lines) if m), None)
         if trade is None or trade.group(6) is None or not final:
             return ["trade amount or Debit / Credit / Total line not found"]
+        if not any(SOURCE_B_EXECUTION.search(line) for line in lines):
+            problems.append("execution date not found")
         amount, amount_currency = _b_number(trade.group(6)), trade.group(7)
         if trade.group(5) == amount_currency and differs(quantity * price, amount, 0.01):
             problems.append(f"quantity x price = {quantity * price:.2f}, but the amount is {amount:.2f}")
@@ -145,9 +169,12 @@ def check_source_b(record, text):
             sign = "+" if record_type == "buy" else "-"
             problems.append(f"amount {sign} fees and taxes = {expected:.2f}, but {label} is {settled:.2f}")
     else:
-        credit = next((m for m in map(SOURCE_B_CREDIT.search, lines) if m), None)
-        if credit is None:
+        credit_line = next((line for line in lines if SOURCE_B_CREDIT.search(line)), None)
+        if credit_line is None:
             return ["dividend line not found"]
+        credit = SOURCE_B_CREDIT.search(credit_line)
+        if not SOURCE_B_CREDIT_DATES.search(credit_line):
+            problems.append("value date not found")
         gross, gross_currency = _b_number(credit.group(4)), credit.group(5)
         if credit.group(2) == gross_currency and differs(quantity * price, gross, 0.01):
             problems.append(f"amount per share x quantity = {quantity * price:.2f}, but the gross amount is {gross:.2f}")

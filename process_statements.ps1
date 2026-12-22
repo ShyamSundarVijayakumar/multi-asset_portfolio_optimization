@@ -48,7 +48,8 @@ try {
         
         # Run OCR
 #	ocrmypdf --force-ocr --clean --deskew --tesseract-oem 1 "$($file.FullName)" "$outputFull"
-	ocrmypdf --force-ocr --deskew --user-words "$scriptDir\words.txt" --tesseract-oem 1 --tesseract-pagesegmode 6 "$($file.FullName)" "$outputFull"
+        # German and English text (the statements have both); a plain PDF is enough, as only its text layer is read
+        ocrmypdf -l deu+eng --force-ocr --deskew --output-type pdf --tesseract-oem 1 --tesseract-pagesegmode 6 "$($file.FullName)" "$outputFull"
 
 
         # Move original only if OCR was successful
@@ -65,4 +66,3 @@ catch {
 }
 
 Write-Host "Workflow Complete." -ForegroundColor Cyan
-pause

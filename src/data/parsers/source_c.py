@@ -24,8 +24,8 @@ SOURCE_C_FEES = ("Currency conversion fee", "French transaction tax", "Stamp dut
 
 
 def _to_float(val):
-    """Float from a number written with '.' or ',' as decimal separator (same rules as
-    clean_decimal, but not rounded); NaN if there is no number."""
+    """Float from a number written with '.' or ',' as decimal separator (when both appear, the last one
+    is the decimal separator), not rounded; NaN if there is no number."""
     val = re.sub(r"[^\d.,eE+-]", "", str(val))
     if "," in val and "." in val:
         val = val.replace(",", "") if val.rfind(".") > val.rfind(",") else val.replace(".", "").replace(",", ".")

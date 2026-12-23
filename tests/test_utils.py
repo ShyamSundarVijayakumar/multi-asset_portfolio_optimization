@@ -1,47 +1,50 @@
-import pytest
 import pandas as pd
-import json
-from pathlib import Path
-from src.utils import check_is_cached, update_cache_timestamp, CACHE_LOG_PATH, read_clean_dataframe
+import pytest
 
-# Fixture to create a dummy data file for testing
+import src.utils as utils
+from src.utils import purge_simulations, read_clean_dataframe
+
+
+# Fixture: a positions-like file where A1 appears twice (a real ISIN may repeat), one simulated A1 row,
+# and two rows without an ISIN
 @pytest.fixture
 def dummy_data(tmp_path):
-    d = tmp_path / "data"
-    d.mkdir()
-    f = d / "test.csv"
-    df = pd.DataFrame({
-        'ISIN': ['A1', 'A1', 'A1', 'B2'], # Note the duplicate A1
-        'Security Name': ['Stock1', 'Stock1', 'Stock1', 'Stock2'],
-        'Is_Simulation': ['False', 'True', 'False', 'False']
-    })
-    df.to_csv(f, index=False)
+    f = tmp_path / "test.csv"
+    pd.DataFrame({
+        'ISIN': ['A1', 'A1', 'A1', 'B2', None, None],
+        'Security Name': ['Stock1', 'Stock1', 'Stock1', 'Stock2', 'Gold', 'Silver'],
+        'Is_Simulation': ['False', 'True', 'False', 'False', None, None],
+    }).to_csv(f, index=False)
     return f
 
-def test_read_clean_dataframe_logic(dummy_data):
-    # Test if it removes duplicates and simulations
-    df = read_clean_dataframe(dummy_data)
-    
-    # Assert A1 duplicate is gone, and Simulation row is gone
-    assert len(df) == 2
-    
-    # Verify the simulation row is actually gone
-    assert 'True' not in df['Is_Simulation'].astype(str).values
-    
-    # Verify the duplicate A1 is gone (only one A1 remains)
-    assert df['ISIN'].value_counts()['A1'] == 1
 
-def test_cache_integration(tmp_path, monkeypatch):
-    # 1. Create a temporary path for the test cache
-    test_cache = tmp_path / ".engine_cache.json"
-    
-    # 2. Monkeypatch the CACHE_LOG_PATH in utils to point to our test file
-    # This prevents the test from touching your real data!
-    monkeypatch.setattr("src.utils.CACHE_LOG_PATH", test_cache)
-    
-    # 3. Test the "Update" function
-    update_cache_timestamp("test_engine")
-    
-    # 4. Test the "Check" function (which now sees our test_cache)
-    assert check_is_cached("test_engine") is True
-    assert check_is_cached("wrong_engine") is False
+def test_read_clean_dataframe_removes_only_simulated_rows(dummy_data):
+    df = read_clean_dataframe(dummy_data)
+    assert len(df) == 5                                          # only the simulated row is gone
+    assert 'True' not in df['Is_Simulation'].astype(str).values
+    assert df['ISIN'].value_counts()['A1'] == 2                  # a repeated ISIN is kept
+    assert df['ISIN'].isna().sum() == 2                          # rows without an ISIN are kept
+
+
+def test_read_clean_dataframe_missing_file(tmp_path):
+    assert read_clean_dataframe(tmp_path / "missing.csv").empty
+
+
+def test_purge_simulations_removes_simulated_rows(dummy_data, tmp_path, monkeypatch):
+    # point the positions and mapper paths at test files, so the real data is never touched
+    monkeypatch.setattr(utils, "P_PATH", dummy_data)
+    monkeypatch.setattr(utils, "M_PATH", tmp_path / "missing_mapper.csv")
+    assert purge_simulations() is True
+    df = pd.read_csv(dummy_data)
+    assert len(df) == 5 and 'Is_Simulation' not in df.columns    # the simulated row and its column are gone
+    assert df['ISIN'].value_counts()['A1'] == 2
+
+
+def test_purge_simulations_leaves_clean_files_untouched(tmp_path, monkeypatch):
+    f = tmp_path / "mapper.csv"
+    pd.DataFrame({'ISIN': ['A1', None, None], 'Security Name': ['Stock1', 'Gold', 'Silver']}).to_csv(f, index=False)
+    before = (f.read_bytes(), f.stat().st_mtime_ns)
+    monkeypatch.setattr(utils, "P_PATH", tmp_path / "missing_positions.csv")
+    monkeypatch.setattr(utils, "M_PATH", f)
+    assert purge_simulations() is False
+    assert (f.read_bytes(), f.stat().st_mtime_ns) == before      # not rewritten

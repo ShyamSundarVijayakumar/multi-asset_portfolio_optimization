@@ -1,5 +1,7 @@
 """What the app runs and reads: the dashboard steps of notebooks 02 and 03, and the files they save."""
+import importlib
 from datetime import datetime
+from pathlib import Path
 
 import pandas as pd
 
@@ -14,9 +16,15 @@ ISSUES = PROCESSED_DIR / "Data_Issues.csv"
 # (label, module in src, function, arguments) per step, in the order the notebooks run them
 PORTFOLIO_STEPS = [
     ("Portfolio engine", "02_portfolio_tracker", "execute_portfolio_engine", ()),
-    ("ETF holdings (kept as they are)", "02_portfolio_tracker", "run_update_orchestrator", ([],)),
+    ("ETF holdings (changed ones only)", "02_portfolio_tracker", "run_update_orchestrator", ()),
     ("Look-through analysis", "02_portfolio_tracker", "generate_look_through", ()),
     ("Master dashboard", "02_portfolio_tracker", "generate_dash", ()),
+]
+# the same with every ETF updated, for the Update all ETFs button on Home
+PORTFOLIO_STEPS_ALL_ETFS = [
+    PORTFOLIO_STEPS[0],
+    ("ETF holdings (all)", "02_portfolio_tracker", "run_update_orchestrator", (True,)),
+    *PORTFOLIO_STEPS[2:],
 ]
 RISK_STEPS = [
     ("Synthetic real estate and bonds", "03_risk_analysis", "step1_synthetic_generation", ()),
@@ -38,9 +46,22 @@ def inputs_changed(output, inputs):
     return built is not None and any(path.exists() and modified(path) > built for path in inputs)
 
 
+def etf_status():
+    """Each ETF's holdings file date, last update and status (src/data/ETF_holdings_enriched.py). Raises if the
+    ETF settings in the .env file are missing."""
+    return importlib.import_module("src.02_portfolio_tracker").etf_status()
+
+
 def portfolio_inputs():
-    """The platform input files of notebook 01 (and the platform 5 file entered by hand)."""
-    return sorted(PROCESSED_DIR.glob("portfolio_platform*_input.csv"))
+    """The files the portfolio dashboard is built from: the platform input files of notebook 01 (and the platform 5
+    file entered by hand), and each ETF's holdings file, manual map and enriched file."""
+    inputs = sorted(PROCESSED_DIR.glob("portfolio_platform*_input.csv"))
+    try:
+        for etf in importlib.import_module("src.02_portfolio_tracker").etf_registry.values():
+            inputs += [Path(etf[key]) for key in ("input", "map", "output") if etf[key] is not None]
+    except Exception:       # ETF settings missing from the .env file: Home shows why
+        pass
+    return inputs
 
 
 def portfolio_kpis():

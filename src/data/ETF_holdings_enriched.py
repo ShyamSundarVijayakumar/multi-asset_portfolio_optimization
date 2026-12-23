@@ -5,6 +5,8 @@ import pandas as pd
 from pathlib import Path
 from datetime import datetime
 
+from src.config import ETF_REMINDER_DAYS
+
 def process_universal_etf(input_path, output_path, config, map_path = None):
     """
     Processes both CSV and Excel files, dynamically finds headers, 
@@ -126,3 +128,65 @@ def process_universal_etf(input_path, output_path, config, map_path = None):
     # Use utf-8-sig to prevent UnicodeEncodeError
     out_df.to_csv(output_path, index=False, encoding='utf-8-sig')
     print(f"\nSuccessfully saved standardized file to: {output_path}")
+
+
+def _file_date(path):
+    """When a file was last written; None if there is no such file."""
+    if path is None or not Path(path).exists():
+        return None
+    return datetime.fromtimestamp(Path(path).stat().st_mtime)
+
+
+def etf_update_status(registry):
+    """
+    One row per ETF of the registry ({key: {'config', 'input', 'output', 'map'}}): its holdings file and that
+    file's date, the last update (date of its enriched file), whether it needs an update, and whether the
+    holdings file is older than ETF_REMINDER_DAYS. An ETF needs an update when its holdings file, or its
+    manual map, is newer than its enriched file, or when it has no enriched file yet.
+    """
+    now = datetime.now()
+    rows = []
+    for key, data in registry.items():
+        holdings, manual_map, updated = (_file_date(data[k]) for k in ('input', 'map', 'output'))
+        if holdings is None:
+            status, needs_update = "Holdings file not found", False
+        elif updated is None:
+            status, needs_update = "Not updated yet", True
+        elif holdings > updated:
+            status, needs_update = "New holdings file", True
+        elif manual_map is not None and manual_map > updated:
+            status, needs_update = "Manual map changed", True
+        else:
+            status, needs_update = "Up to date", False
+        rows.append({
+            "ETF": key,
+            "Name": data['config']['index_name'],
+            "Holdings file": Path(data['input']).name,
+            "Holdings file date": holdings.date() if holdings else None,
+            "Last update": updated.date() if updated else None,
+            "Needs update": needs_update,
+            "Download new file": holdings is not None and (now - holdings).days > ETF_REMINDER_DAYS,
+            "Status": status,
+        })
+    return pd.DataFrame(rows)
+
+
+def update_etfs(registry, update_all=False):
+    """
+    Updates the enriched file of every ETF that needs it (see etf_update_status), or of every ETF with
+    update_all=True. An ETF whose holdings file is missing, or whose update fails (for example, no connection
+    to Yahoo Finance), keeps its last enriched file.
+    """
+    status = etf_update_status(registry)
+    for (key, data), row in zip(registry.items(), status.to_dict('records')):
+        label = f"ETF {key} ({row['Name']})"
+        reminder = f"; holdings file older than {ETF_REMINDER_DAYS} days, download a new one"
+        print(f"{label}: {row['Status']}{reminder if row['Download new file'] else ''}")
+        if row['Holdings file date'] is None or not (update_all or row['Needs update']):
+            continue
+        print(f"\n--- Updating {label} ---")
+        try:
+            process_universal_etf(input_path=data['input'], output_path=data['output'],
+                                  map_path=data['map'], config=data['config'])
+        except Exception as error:
+            print(f"\n{label}: update failed ({type(error).__name__}: {error}); its last enriched file is kept.")

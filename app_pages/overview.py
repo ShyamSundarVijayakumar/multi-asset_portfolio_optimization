@@ -1,7 +1,8 @@
-"""Home: headline figures of the portfolio and the latest saved dashboards."""
+"""Home: headline figures of the portfolio, the latest saved dashboards and the state of the ETF holdings."""
 import streamlit as st
 
 from src.app import pipeline, ui
+from src.config import ETF_REMINDER_DAYS
 
 
 @st.cache_data(show_spinner=False)
@@ -57,3 +58,22 @@ with simulator_col:
             "What-if", "off", "Uses the risk dashboard's steps")
     if st.button("Open", key="open_simulator", type="primary", **ui.FULL):
         st.switch_page("app_pages/simulator.py")
+
+ui.section("ETF holdings")
+try:
+    etf_status = pipeline.etf_status()
+except Exception as error:
+    st.warning(f"The ETF status could not be read; check the ETF entries in the .env file. "
+               f"({type(error).__name__}: {error})")
+else:
+    ui.etf_card(etf_status)
+    note_col, update_col = st.columns([3, 1], vertical_alignment="center")
+    note_col.caption(f"An ETF with a new holdings file is updated by the next portfolio run. Download a new "
+                     f"holdings file from the ETF provider when one is older than {ETF_REMINDER_DAYS} days.")
+    with update_col.popover("Update all ETFs", **ui.POPOVER_FULL):
+        st.markdown("Reads the holdings file of every ETF again and looks up each holding on Yahoo Finance, "
+                    "then rebuilds the portfolio dashboard. It can take a while: a second or two per holding.")
+        if st.button("Update all and rebuild", key="update_all", type="primary", **ui.FULL):
+            st.session_state["update_all_etfs"] = True     # the portfolio page runs its steps with every ETF
+            st.session_state["run"] = "portfolio"
+            st.switch_page("app_pages/portfolio.py")

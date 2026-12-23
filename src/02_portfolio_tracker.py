@@ -1,11 +1,10 @@
 import os
-import datetime
 from pathlib import Path
 import pandas as pd
 import sys
 
 sys.path.append(os.path.abspath(".."))
-from src.data.ETF_holdings_enriched import process_universal_etf
+from src.data.ETF_holdings_enriched import etf_update_status, update_etfs
 from src.analytics.look_through_analysis import run_look_through_analysis
 from src.analytics.portfolio_visualizer import generate_master_dashboard
 from src.config import PROCESSED_DIR, CHARTS_DIR
@@ -81,44 +80,26 @@ etf4_config = {
     "col_country": Country
 }
 
+# One entry per ETF: how to read its holdings file, where that file is and where its enriched file goes
+etf_registry = {
+    '1': {'config': etf1_config, 'input': etf1_input_csv, 'output': etf1_output_csv, 'map': etf1_map_file},
+    '2': {'config': etf2_config, 'input': etf2_input_csv, 'output': etf2_output_csv, 'map': None},
+    '3': {'config': etf3_config, 'input': etf3_input_csv, 'output': etf3_output_csv, 'map': None},
+    '4': {'config': etf4_config, 'input': etf4_input_csv, 'output': etf4_output_csv, 'map': None}
+}
+
 def execute_portfolio_engine():
     """Runs the base portfolio engine script."""
     import src.data.portfolio_engine as pe
     pe.run_pipeline() 
 
-def run_update_orchestrator(selected_targets):
-    """
-    selected_targets: A list passed from Streamlit, e.g., ['1', '4'] or [] for none.
-    """
-    date_file = "last_run.txt"
-    today = datetime.datetime.now()
-    
-    etf_registry = {
-        '1': {'config': etf1_config, 'input': etf1_input_csv, 'output': etf1_output_csv, 'map': etf1_map_file},
-        '2': {'config': etf2_config, 'input': etf2_input_csv, 'output': etf2_output_csv, 'map': None},
-        '3': {'config': etf3_config, 'input': etf3_input_csv, 'output': etf3_output_csv, 'map': None},
-        '4': {'config': etf4_config, 'input': etf4_input_csv, 'output': etf4_output_csv, 'map': None}
-    }
-    
-    if not selected_targets:
-        print("No updates selected for today. Passing through...")
-        return
+def etf_status():
+    """Each ETF's holdings file date, last update and whether it needs an update (see etf_update_status)."""
+    return etf_update_status(etf_registry)
 
-    ran_update = False
-    for t in selected_targets:
-        if t in etf_registry:
-            data = etf_registry[t]
-            process_universal_etf(
-                input_path=data['input'],
-                output_path=data['output'],
-                map_path=data['map'],
-                config=data['config']
-            )
-            ran_update = True
-            
-    if ran_update:
-        with open(date_file, "w") as f:
-            f.write(today.strftime("%Y-%m-%d"))
+def run_update_orchestrator(update_all=False):
+    """Updates the ETFs whose holdings file changed since their last update; every ETF with update_all=True."""
+    update_etfs(etf_registry, update_all=update_all)
 
 def generate_look_through():
     """Generates the Master Look Through Exposure."""

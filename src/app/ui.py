@@ -6,7 +6,7 @@ import inspect
 import io
 import traceback
 import webbrowser
-from datetime import datetime
+from datetime import date, datetime
 from html import escape
 from pathlib import Path
 
@@ -14,6 +14,7 @@ import streamlit as st
 import streamlit.components.v1 as components
 
 from src.app import pipeline
+from src.config import ETF_REMINDER_DAYS
 
 ASSETS_DIR = Path(__file__).resolve().parents[2] / "assets"
 # the navigation bar sits at the top from Streamlit 1.46 on; older versions show it in the sidebar
@@ -100,6 +101,28 @@ header[data-testid="stHeader"] {
 .cc-chip.ok { color: #86efac; border-color: rgba(34, 197, 94, 0.35); background: rgba(34, 197, 94, 0.10); }
 .cc-chip.warn { color: #fcd34d; border-color: rgba(245, 158, 11, 0.35); background: rgba(245, 158, 11, 0.10); }
 .cc-chip.off { color: var(--cc-muted); border-color: var(--cc-border); background: rgba(148, 163, 184, 0.08); }
+.cc-chip.loss { color: #fca5a5; border-color: rgba(239, 68, 68, 0.35); background: rgba(239, 68, 68, 0.10); }
+.cc-card.cc-etf { min-height: 0; padding: 6px 22px; }
+.cc-etf-row {
+  display: grid; grid-template-columns: minmax(0, 2.4fr) minmax(0, 1.2fr) minmax(0, 1.2fr) minmax(0, 2.2fr);
+  gap: 16px; align-items: center; padding: 13px 0; border-bottom: 1px solid var(--cc-border);
+  font-size: 13.5px; color: #e2e8f0; font-variant-numeric: tabular-nums;
+}
+.cc-etf-row:last-child { border-bottom: none; }
+.cc-etf-row b { font-weight: 600; color: #f1f5f9; }
+.cc-etf-row small {
+  display: block; margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-size: 12px; color: var(--cc-muted);
+}
+.cc-etf-head {
+  padding: 14px 0 10px; font-size: 11.5px; font-weight: 600; letter-spacing: .05em; text-transform: uppercase;
+  color: var(--cc-muted);
+}
+.cc-etf-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+@media (max-width: 900px) {
+  .cc-etf-row { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .cc-etf-head { display: none; }
+}
 .cc-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 12px; }
 .cc-tool-title { font-size: 19px; font-weight: 700; letter-spacing: -.01em; color: #f8fafc; }
 .cc-tool-meta { font-size: 13px; color: var(--cc-muted); font-variant-numeric: tabular-nums; }
@@ -164,6 +187,34 @@ def card(icon, title, text, chip, tone, meta):
                 f'<span class="cc-chip {tone}">{escape(chip)}</span></div>'
                 f'<div class="cc-card-title">{escape(title)}</div><div class="cc-card-text">{escape(text)}</div>'
                 f'<div class="cc-card-meta">{escape(meta)}</div></div>', unsafe_allow_html=True)
+
+
+def etf_card(status):
+    """One row per ETF (status from pipeline.etf_status): its holdings file and that file's date, the last update,
+    and chips for the status and for a holdings file older than ETF_REMINDER_DAYS."""
+    rows = []
+    for etf in status.to_dict("records"):
+        tone = {"Up to date": "ok", "Holdings file not found": "loss"}.get(etf["Status"], "warn")
+        chips = f'<span class="cc-chip {tone}">{escape(etf["Status"])}</span>'
+        if etf["Download new file"]:
+            chips += (f'<span class="cc-chip warn" title="The holdings file is older than {ETF_REMINDER_DAYS} days">'
+                      f'Download a new file</span>')
+        name = etf["Name"] if isinstance(etf["Name"], str) and etf["Name"] else f"ETF {etf['ETF']}"
+        rows.append(f'<div class="cc-etf-row"><div><b>{escape(name)}</b><small>{escape(etf["Holdings file"])}</small>'
+                    f'</div><div>{_day(etf["Holdings file date"])}</div><div>{_day(etf["Last update"])}</div>'
+                    f'<div class="cc-etf-chips">{chips}</div></div>')
+    head = ('<div class="cc-etf-row cc-etf-head"><span>ETF</span><span>Holdings file</span><span>Last update</span>'
+            '<span>Status</span></div>')
+    st.markdown(f'<div class="cc-card cc-etf">{head}{"".join(rows)}</div>', unsafe_allow_html=True)
+
+
+def _day(day):
+    """'20 Dec 2026' with how long ago below it; '–' without a date."""
+    if not isinstance(day, date):
+        return "–"
+    days = (date.today() - day).days
+    ago_text = "today" if days <= 0 else "yesterday" if days == 1 else f"{days} days ago"
+    return f"{day:%d %b %Y}<small>{ago_text}</small>"
 
 
 def build_status(path, inputs):

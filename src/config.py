@@ -80,6 +80,13 @@ YFINANCE_SLEEP = 1.0
 SYNTHETIC_ETFS = os.getenv("Etf1_ticker")
 
 # =============================================================================
+# ETF Holdings
+# =============================================================================
+
+# A holdings file older than this many days is flagged in notebook 02 and the app: time to download a new one
+ETF_REMINDER_DAYS = 90
+
+# =============================================================================
 # Output Files
 # =============================================================================
 

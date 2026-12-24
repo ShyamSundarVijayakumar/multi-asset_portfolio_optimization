@@ -53,15 +53,6 @@ SOURCES = {
 _AS_REASON = {"Out of date": "is out of date", "Failed": "failed", "Not run yet": "has not run yet",
               "In this run": "runs now"}
 
-# the steps of notebook 03, which the what-if simulator runs with the simulated asset; like the notebook, without
-# the equal-weight indices (step4_index_construction), as the optimization uses the individual assets
-RISK_STEPS = [
-    ("Synthetic real estate and bonds", "03_risk_analysis", "step1_synthetic_generation", ()),
-    ("Market data and EUR/USD", "03_risk_analysis", "step2_fx_sync", ()),
-    ("Asset class files", "03_risk_analysis", "step3_data_consolidation", ()),
-    ("Risk dashboard", "03_risk_analysis", "step5_generate_dashboard", ()),
-]
-
 
 def modified(path):
     """When a file was last written; None if it does not exist."""

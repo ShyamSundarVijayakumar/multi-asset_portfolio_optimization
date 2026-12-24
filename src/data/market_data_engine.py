@@ -48,13 +48,13 @@ def update_central_fx_file(market_data_dir: Path) -> pd.Series:
         
     return combined_fx.set_index('date')['rate']
 
-def update_and_fetch_market_data():
+def update_and_fetch_market_data(market_data_dir: Path = MARKET_DATA_DIR,
+                                 mapper_file: Path = CONFIG_DIR / "yfinance_ticker_mapper.csv"):
     """
     Fetches and updates stock data, strictly enforcing currency conversion via the central FX file.
+    Reads the tickers from `mapper_file` and keeps the prices in `market_data_dir` (the app's what-if
+    simulation passes its own copies of both).
     """
-    market_data_dir = MARKET_DATA_DIR
-    mapper_file = CONFIG_DIR / "yfinance_ticker_mapper.csv"
-    
     # Phase 1: Get the reliable local FX dictionary/series
     fx_series = update_central_fx_file(market_data_dir)
     

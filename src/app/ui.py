@@ -424,28 +424,32 @@ def run_steps(title, steps, output):
     return True, log.getvalue()
 
 
-def dashboard_page(title, path, number, note=None):
+def dashboard_page(title, path, number, what_if=None):
     """A saved dashboard over the whole window, with its status and date and a button that runs its notebook
-    (number) again in the background."""
+    (number) again in the background. `what_if` is a (label, path) of a simulated dashboard, one more choice in the
+    date picker."""
     st.markdown(_FULL_WINDOW, unsafe_allow_html=True)
     state = pipeline.run_state()
     active = bool(state and state["active"])
     info = pipeline.notebook_status(state)[number]
     info_col, date_col, open_col, run_col = st.columns([7, 1.5, 1.7, 1.5], vertical_alignment="center")
     copies = {copy.parent.name: copy for copy in runner.RUNS_DIR.glob(f"*/{path.name}")}   # kept by runs from the app
-    day = date_col.selectbox("Date", ["Latest", *sorted(copies, reverse=True)], key=f"date_{number}",
-                             label_visibility="collapsed", format_func=lambda day: day if day == "Latest" else
+    choices = ["Latest", *(["What-if"] if what_if else []), *sorted(copies, reverse=True)]
+    day = date_col.selectbox("Date", choices, key=f"date_{number}", label_visibility="collapsed",
+                             format_func=lambda day: day if day in ("Latest", "What-if") else
                              f"{datetime.strptime(day, '%Y-%m-%d'):%d %b %Y}")
     shown = copies.get(day)
-    if shown is None:
+    if day == "What-if":
+        label, path = what_if
+        meta, status_chip = f"{label} · {built(path)}", '<span class="cc-chip warn">What-if</span>'
+    elif shown is None:
         meta = built(path) + (f" · {info['reason']}" if info["reason"] else "")
         status_chip = chip(info["status"], info["error"])
     else:
         meta, path = f"Saved with the run of {when(pipeline.modified(shown))}", shown
         status_chip = '<span class="cc-chip off">Earlier run</span>'
-    note_chip = f'<span class="cc-chip warn">{escape(note)}</span>' if note and shown is None else ""
     info_col.markdown(f'<div class="cc-toolbar"><span class="cc-tool-title">{escape(title)}</span>'
-                      f'{status_chip}{note_chip}<span class="cc-tool-meta">{escape(meta)}</span></div>',
+                      f'{status_chip}<span class="cc-tool-meta">{escape(meta)}</span></div>',
                       unsafe_allow_html=True)
     if open_col.button("Open in browser", key=f"open_{number}", disabled=not path.exists(), **FULL):
         if not webbrowser.open(path.resolve().as_uri()):

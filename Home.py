@@ -21,5 +21,7 @@ page = st.navigation([
     st.Page("app_pages/inputs.py", title="Inputs", icon=":material/input:"),
     st.Page("app_pages/simulator.py", title="Simulator", icon=":material/science:"),
 ], position=ui.NAV_POSITION)
-ui.run_panel()          # the progress of running notebooks, on every page
+running = ui.run_panel()        # a message when a run has ended
 page.run()
+if running:
+    ui.live_panel()             # the progress of running notebooks, on every page

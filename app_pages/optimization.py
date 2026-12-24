@@ -78,7 +78,9 @@ results_tab, runs_tab = st.tabs(["Results", "Run notebooks"])
 with results_tab:
     with_results = [number for number in results.SHORT if results.dates(number)]
     default = with_results[-1] if with_results else "11"
-    number = st.segmented_control("Notebook", list(results.SHORT), default=default, key="results_notebook",
+    if st.session_state.get("results_notebook") not in results.SHORT:     # none picked yet, nor set by a run
+        st.session_state["results_notebook"] = default
+    number = st.segmented_control("Notebook", list(results.SHORT), key="results_notebook",
                                   format_func=lambda n: f"{n} {results.SHORT[n]}", label_visibility="collapsed",
                                   **ui.STRETCH) or default
     days = results.dates(number)

@@ -535,21 +535,29 @@ def notebook_output(path):
 
 
 def run_panel():
-    """While notebooks run: a panel in the bottom right corner of every page with their progress, the log and a Stop
-    button. It refreshes every two seconds; when the run ends, the page reloads with a message about it."""
+    """Before the page: notes a run that goes on and returns True, so that live_panel() follows the page. When a run
+    that this session watched has ended: a message about it, the Optimization page ticks again what is not up to
+    date, and its Results show the last notebook of the run."""
     state = pipeline.run_state()
     if state and state["active"]:
         st.session_state["watched_run"] = state["started"]
-        _live_panel()
-    elif state and st.session_state.get("watched_run") == state["started"]:
+        return True
+    if state and st.session_state.get("watched_run") == state["started"]:
         del st.session_state["watched_run"]
         for key in [key for key in st.session_state if key.startswith("tick_")]:
-            del st.session_state[key]        # the Optimization page ticks again what is not up to date now
+            del st.session_state[key]
+        ran = [number for number in state["notebooks"] if number in state["done"] or number == state.get("failed")]
+        if shown := [number for number in ran if number in results.SHORT]:
+            st.session_state["results_notebook"] = shown[-1]
         _announce(state)
+    return False
 
 
 @st.fragment(run_every=2)
-def _live_panel():
+def live_panel():
+    """While notebooks run: a panel in the bottom right corner with their progress, the log and a Stop button. It
+    refreshes every two seconds; when the run ends, the page reloads. It comes after the page, so that the page's own
+    elements keep their place: tabs and expanders stay as they are when a run starts or ends."""
     state = pipeline.run_state()
     if not (state and state["active"]):
         st.rerun()                           # the whole page, with the new results

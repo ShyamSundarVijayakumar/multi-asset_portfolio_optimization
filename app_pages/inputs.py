@@ -7,6 +7,7 @@ import streamlit as st
 
 from src.app import inputs, pipeline, runner, ui
 from src.config import ETF_REMINDER_DAYS, PROJECT_ROOT
+from src.data.ocr import scans_waiting
 
 
 @st.cache_data(show_spinner=False)
@@ -43,11 +44,27 @@ def notebook_tags(places):
                     (place, pipeline.title(place) if place in pipeline.NOTEBOOKS else place) for place in places])
 
 
+def notebook_problem(number):
+    """What a notebook printed and its error if its last run from the app failed; True if it did."""
+    run = inputs.last_run(number)
+    if active or run is None or run["ok"]:
+        return False
+    st.markdown(f'<div class="cc-note">Notebook {number} stopped on its last run, '
+                f'{ui.when(datetime.fromisoformat(run["finished"]))}. What it printed:</div>', unsafe_allow_html=True)
+    if run["printed"]:
+        st.code(ui.tail(run["printed"]), language="text")
+    st.error(run["error"])
+    if run["details"]:
+        with st.expander("Error details"):
+            st.code(ui.tail(run["details"]), language="text")
+    return True
+
+
 state = pipeline.run_state()
 active = bool(state and state["active"])
 statuses = pipeline.notebook_status(state)
 sources = inputs.statement_sources()
-waiting = inputs.scans_waiting()
+waiting = scans_waiting()
 files = inputs.edited_files()
 settings, differ = settings_overview(tuple((str(path), path.stat().st_mtime) for path in
                                            [inputs.CONFIG_FILE, *runner.notebook_paths().values()] if path.exists()))
@@ -72,7 +89,7 @@ elif new:
                        f"in source {and_join(source['source'] for source in new)}"
                        + (f"; {plural(len(waiting), 'scan')} to OCR" if waiting else ""), "warn")
 elif waiting:
-    statements_tile = ("Statements", f"{len(waiting)} to OCR", "scans wait for Start_OCR.bat", "warn")
+    statements_tile = ("Statements", f"{len(waiting)} to OCR", "new Source A scans", "warn")
 else:
     statements_tile = ("Statements", "Up to date", "sources A to D", "")
 if etf is None:
@@ -104,7 +121,7 @@ with statements_tab:
         status = chip(source["status"], source["tone"], ", ".join(path.name for path in source["new"][:20]))
         if source["source"] == "A" and waiting:
             status += chip(f"{plural(len(waiting), 'scan')} wait for OCR", "warn",
-                           "Run Start_OCR.bat: notebook 01 reads the searchable PDFs it makes")
+                           "Notebook 01 can read them once they are searchable")
         written = f"{ui.when(read)} · {plural(source['rows'], 'row')}" if read else "not written yet"
         rows.append([
             f'<b>Source {source["source"]}</b><small title="{escape(str(folder or ""))}">{escape(where)}</small>',
@@ -114,29 +131,29 @@ with statements_tab:
         ])
     ui.grid_card("minmax(0, 1.3fr) minmax(0, 1.3fr) minmax(0, 1.9fr) minmax(0, 1.6fr)",
                  ["Source", "Statements", "Read into", "Status"], rows)
+    if waiting:
+        both_col, ocr_col, note_col = st.columns([2, 1.9, 3.7], vertical_alignment="center")
+        run_button(both_col, "OCR and read statements", ["00", "01"], "ocr_and_read",
+                   "Runs notebook 00, then notebook 01; 01 does not run if a scan fails", primary=True)
+        run_button(ocr_col, "Make scans searchable", ["00"], "ocr_only",
+                   "Runs notebook 00 in the background: OCR of the new Source A scans")
+        note_col.caption(f"{plural(len(waiting), 'new scan')} in Source A: {', '.join(p.name for p in waiting[:5])}"
+                         + (" and more" if len(waiting) > 5 else ""))
     read_col, rebuild_col, note_col = st.columns([1.4, 2, 4.2], vertical_alignment="center")
     run_button(read_col, "Read statements", ["01"], "read_statements",
                "Runs notebook 01 in the background: reads the statements of sources A to D into their files",
-               primary=True)
+               primary=not waiting)
     run_button(rebuild_col, "Read and rebuild dashboard", ["01", "02"], "read_and_rebuild",
                "Runs notebook 01, then notebook 02 for the portfolio dashboard; 02 does not run if 01 stops")
-    note_col.caption("Run Start_OCR.bat first, so that new Source A scans can be read. Notebook 01 stops at a "
-                     "statement it cannot read or whose numbers do not add up: the files of that source and of the "
-                     "sources after it stay as they were.")
-
-    info, run = statuses["01"], inputs.last_run("01")
-    finished = f", {ui.when(datetime.fromisoformat(run['finished']))}" if run else ""
-    if info["status"] == "Failed":
-        st.markdown(f'<div class="cc-note">Notebook 01 stopped on its last run{finished}. What it printed:</div>',
-                    unsafe_allow_html=True)
-        if run and run["printed"]:
-            st.code(ui.tail(run["printed"]), language="text")
-        st.error(info["error"])
-        if info["details"]:
-            with st.expander("Error details"):
-                st.code(ui.tail(info["details"]), language="text")
-    elif run:
-        with st.expander(f"What notebook 01 printed on its last run from the app{finished}"):
+    note_col.caption("Notebook 01 stops at a statement it cannot read or whose numbers do not add up: the files of "
+                     "that source and of the sources after it stay as they were.")
+    if waiting:
+        notebook_problem("00")
+    if statuses["01"]["status"] == "Failed":
+        notebook_problem("01")
+    elif run := inputs.last_run("01"):
+        with st.expander(f"What notebook 01 printed on its last run from the app, "
+                         f"{ui.when(datetime.fromisoformat(run['finished']))}"):
             st.code(ui.tail(run["printed"]) or "Nothing printed.", language="text")
 
     ui.section("ETF holdings, updated by notebook 02")

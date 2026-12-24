@@ -2,7 +2,6 @@
 files you edit, the assets of the optimization and the settings of src/config.py and the notebooks. The app shows
 them; you change them in their files."""
 import ast
-import os
 from collections import Counter
 
 import nbformat
@@ -60,17 +59,6 @@ def _rows(path):
         return len(pd.read_csv(path))
     except (pd.errors.EmptyDataError, pd.errors.ParserError, UnicodeDecodeError):
         return 0
-
-
-def scans_waiting():
-    """The scans that Start_OCR.bat has not turned into searchable PDFs yet: the PDFs and files without an extension
-    in the folder named source_a_path in the .env file; none if it is not set."""
-    name = os.getenv("source_a_path")
-    folder = PROJECT_ROOT / name if name else None
-    if folder is None or not folder.is_dir():
-        return []
-    return sorted(path for path in folder.iterdir() if path.is_file() and not path.name.startswith(".")
-                  and path.suffix.lower() in (".pdf", ""))
 
 
 def last_run(number):

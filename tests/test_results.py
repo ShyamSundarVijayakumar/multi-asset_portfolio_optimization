@@ -91,3 +91,37 @@ def test_runner_keeps_the_dashboard_with_the_run(tmp_path, monkeypatch):
     copy = tmp_path / "notebook_runs" / date.today().isoformat() / "Master_Dashboard.html"
     assert copy.read_text() == "<html>dashboard</html>"
     assert pd.Timestamp(copy.stat().st_mtime, unit="s") == pd.Timestamp(dashboard.stat().st_mtime, unit="s")
+
+
+def test_settings_of_one_run(tmp_path):
+    nb = nbformat.v4.new_notebook(cells=[nbformat.v4.new_code_cell(
+        'CLASS_BOUNDS = {"Stocks": (0.20, 0.60), "ETF": (0.20, 0.60),   # lowest and highest share\n'
+        '                "Bond": (0.05, 0.30)}                        # of the whole portfolio\n'
+        'RISK_LEVEL = "medium"      # "low", "medium"\n                          # or a yearly volatility\nLAST = 1')])
+    path = tmp_path / "09_test.ipynb"
+    bounds = {"Stocks": (0.1, 0.5), "ETF": (0.2, 0.6), "Bond": (0.05, 0.4)}
+    assert runner.apply_settings(nb, {"RISK_LEVEL": "0.12", "CLASS_BOUNDS": repr(bounds)}) == {
+        "RISK_LEVEL", "CLASS_BOUNDS"}
+    nbformat.write(nb, path)
+    assert results.setting_in(path, "CLASS_BOUNDS") == bounds       # its two lines were replaced together
+    assert (results.setting_in(path, "RISK_LEVEL"), results.setting_in(path, "LAST")) == (0.12, 1)
+    assert results.setting_in(path, "OTHER") is None
+
+
+def test_risk_levels_and_class_shares(tmp_path, monkeypatch):
+    monkeypatch.setattr(results, "CHARTS", tmp_path / "charts")
+    monkeypatch.setattr(runner, "RUNS_DIR", tmp_path / "notebook_runs")
+    assert set(results.risk_levels()) == {"low", "medium", "high", "very high"} and results.class_shares() == {}
+    folder = tmp_path / "charts" / "nsga2_optimization" / "2026-12-20"
+    folder.mkdir(parents=True)
+    pd.DataFrame({"Your_Portfolio": ["", "today 13.4%"]}, index=["low", "medium"]).to_csv(folder / "risk_levels.csv")
+    pd.DataFrame({"Today_%": [40.0, 10.0]}, index=["Stocks", "RealEstate"]).to_csv(folder / "input_summary.csv")
+    assert results.risk_levels()["today"] == "13.4%"
+    assert results.class_shares() == {"Stocks": 40.0, "RealEstate": 10.0}
+
+
+def test_bounds_problem():
+    assert results.bounds_problem({"Stocks": (20, 60), "Bond": (5, 30)}, 10) is None
+    assert "above the highest" in results.bounds_problem({"Stocks": (70, 60), "Bond": (5, 30)}, 10)
+    assert "add up to 95%" in results.bounds_problem({"Stocks": (60, 70), "Bond": (35, 50)}, 10)
+    assert "add up to 80%" in results.bounds_problem({"Stocks": (20, 50), "Bond": (5, 30)}, 10)

@@ -13,6 +13,7 @@ notebooks after it would use its old results. Everything is written to data/note
     history.json              the last run of every notebook: when it finished, how long it took, the error if any
     run.log                   what the notebooks of the last run printed
 """
+import ast
 import json
 import os
 import re
@@ -76,17 +77,32 @@ def duration(seconds):
 
 
 def apply_settings(nb, settings):
-    """Changes the line NAME = ... of the notebook's code cells to NAME = value for every setting; returns the names
-    that were found."""
+    """Changes the line NAME = ... of the notebook's code cells to NAME = value for every setting, also when its value
+    goes over several lines; returns the names that were found."""
     found = set()
     for cell in nb.cells:
-        if cell.cell_type == "code":
-            for name, value in settings.items():
-                cell.source, count = re.subn(rf"^{re.escape(name)}\s*=(?!=).*$", f"{name} = {value}", cell.source,
-                                             flags=re.MULTILINE)
-                if count:
+        if cell.cell_type != "code":
+            continue
+        for name, value in settings.items():
+            lines = cell.source.split("\n")
+            for start, line in enumerate(lines):
+                if re.match(rf"{re.escape(name)}\s*=(?!=)", line):
+                    lines[start:_end_of_statement(lines, start)] = [f"{name} = {value}"]
+                    cell.source = "\n".join(lines)
                     found.add(name)
+                    break
     return found
+
+
+def _end_of_statement(lines, start):
+    """The number of the line after the statement that begins on line `start`."""
+    for end in range(start + 1, len(lines) + 1):
+        try:
+            ast.parse("\n".join(lines[start:end]))
+            return end
+        except SyntaxError:
+            continue
+    return start + 1
 
 
 def _now():

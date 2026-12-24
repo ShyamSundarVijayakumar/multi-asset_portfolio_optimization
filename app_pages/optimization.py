@@ -9,6 +9,8 @@ from src.app import pipeline, results, runner, ui
 
 GROUPS = [("Dashboards: the optimization starts from their results", ["02", "03"]),
           ("Optimization", pipeline.OPTIMIZATION)]
+RISK_LEVELS = ["today", "low", "medium", "high", "very high"]     # the names RISK_LEVEL takes in notebooks 09 and 10
+OWN_NUMBER = "Your own number"
 COLUMNS = [0.45, 4, 2.2, 3.4]       # tick, notebook, last result, status
 
 
@@ -63,6 +65,75 @@ def show_results(number, day, newest, head):
                 "from the app (tab Run notebooks).")
     else:
         st.caption("The full notebook output is kept for runs started from the app.")
+
+
+def run_settings(ticked):
+    """The pickers for the risk level and the class bounds of notebooks 09 and 10 in the next run. Returns the
+    settings that differ from the notebooks, as the runner takes them, and False if they cannot work."""
+    both = [number for number in ("09", "10") if number in paths]
+    concerned = [number for number in both if number in ticked]
+    off = active or not concerned
+    chosen = {}
+    risk_col, own_col, text_col = st.columns([3, 1.6, 3.4], vertical_alignment="bottom")
+
+    levels = sorted({str(results.setting_in(paths[number], "RISK_LEVEL")) for number in both})
+    volatility = results.risk_levels()
+    as_set = f"As in the notebooks ({', '.join(levels)})"
+    options = {as_set: None, OWN_NUMBER: None}
+    for level in RISK_LEVELS:
+        options[f"{level} ({volatility[level]})" if level in volatility else level] = level
+    choice = risk_col.selectbox("Risk level for this run (yearly volatility)", list(options), key="risk_level",
+                                disabled=off, help="Notebooks 09 and 10 look for the best allocation at this risk. "
+                                                   "Notebook 11 plans the switch to the result of notebook 10.")
+    if choice == OWN_NUMBER:
+        number = own_col.number_input("Volatility (% a year)", 1.0, 60.0, 10.0, 0.5, key="own_risk", disabled=off)
+        chosen["RISK_LEVEL"] = repr(round(number / 100, 4))
+    elif options[choice]:
+        chosen["RISK_LEVEL"] = repr(options[choice])
+    used = []                                            # the level of each one's last run from the app
+    history = runner.read_json(runner.HISTORY_FILE) or {}
+    for number in both:
+        entry = history.get(number) or {}
+        copy = runner.DATA_DIR / entry["copy"] if entry.get("ok") and entry.get("copy") else None
+        if copy and copy.exists():
+            level = results.setting_in(copy, "RISK_LEVEL") or "?"
+            used.append(f"{number} {level if isinstance(level, str) else f'{100 * level:g}%'}")
+    text_col.caption(("" if concerned else "Tick 09 or 10 to choose these. ")
+                     + (f"Last runs from the app: {', '.join(used)}." if used else ""))
+
+    problem = None
+    own = results.setting_in(paths["09"], "CLASS_BOUNDS") if "09" in paths else None
+    if own:
+        shares, bounds = results.class_shares(), {}
+        with st.expander("Class bounds for this run: lowest and highest share of the portfolio (%)"):
+            for column, (name, pair) in zip(st.columns(len(own)), own.items()):
+                today = f"today {shares[name]:.1f}%" if name in shares else ""
+                column.markdown(f'<div class="cc-nb"><b>{escape(name)}</b><small>{today}</small></div>',
+                                unsafe_allow_html=True)
+                bounds[name] = tuple(
+                    column.number_input(label, 0.0, 100.0, round(100 * share, 2), 0.5, disabled=off,
+                                        key=f"bound_{label}_{name}")
+                    for label, share in zip(("Lowest", "Highest"), pair))
+            real_estate = shares.get("RealEstate", 0.0)
+            st.caption((f"RealEstate stays fixed at its share today ({real_estate:.1f}%). " if real_estate else
+                        "RealEstate stays fixed at its share today. ")
+                       + "The notebooks' own values come back when you leave this page.")
+        if any(abs(new - 100 * old) > 1e-6 for name in own for new, old in zip(bounds[name], own[name])):
+            chosen["CLASS_BOUNDS"] = repr({name: tuple(round(share / 100, 4) for share in pair)
+                                           for name, pair in bounds.items()})
+            changed = [f"{name} {low:g} to {high:g}%" for name, (low, high) in bounds.items()
+                       if any(abs(new - 100 * old) > 1e-6 for new, old in zip((low, high), own[name]))]
+            st.info(f"Changed for this run: {', '.join(changed)}.")
+            problem = results.bounds_problem(bounds, real_estate)
+            if problem:
+                st.error(problem)
+    if not concerned:
+        return {}, True
+    if chosen and len(both) > len(concerned):
+        st.warning("Tick both 09 and 10: they should use the same settings.")
+    elif chosen and "11" not in ticked:
+        st.warning("Tick 11 as well: its switching plan would still be for the old allocation.")
+    return chosen, problem is None
 
 
 ui.hero("Notebooks 02 to 11", "Optimization",
@@ -130,11 +201,13 @@ with runs_tab:
                    f"and not ticked: the ticked notebooks that read {'its' if one else 'their'} results would use the "
                    f"old ones.")
 
+    chosen, possible = run_settings(ticked)
     run_col, log_col, note_col = st.columns([1.6, 1.4, 5], vertical_alignment="center")
     label = ("A run is going on" if active else f"Run {len(ticked)} notebook{'' if len(ticked) == 1 else 's'}"
              if ticked else "Tick notebooks to run")
-    if run_col.button(label, key="run_ticked", type="primary", disabled=active or not ticked, **ui.FULL):
-        pipeline.start_run(ticked)
+    if run_col.button(label, key="run_ticked", type="primary", disabled=active or not ticked or not possible,
+                      **ui.FULL):
+        pipeline.start_run(ticked, chosen)
         st.rerun()
     if runner.LOG_FILE.exists() and runner.LOG_FILE.stat().st_size:
         with log_col.popover("Last run log", **ui.POPOVER_FULL):

@@ -10,6 +10,7 @@ import re
 import tokenize
 
 import nbformat
+import numpy as np
 import pandas as pd
 
 from src.app import runner
@@ -195,6 +196,57 @@ def executed_copy(number, day):
     """The notebook as the app ran it on that day, with its outputs (a successful run before a failed one)."""
     copies = sorted((runner.RUNS_DIR / day).glob(f"{number}_*.ipynb"), key=lambda path: path.stem.endswith("_failed"))
     return copies[0] if copies else None
+
+
+def setting_in(path, name):
+    """The value a notebook or an executed copy gives a setting, e.g. 'medium' for RISK_LEVEL; None without it."""
+    table = settings(path)
+    values = table.loc[table["Setting"] == name, "Value"]
+    return ast.literal_eval(values.iloc[0]) if len(values) else None
+
+
+def risk_levels():
+    """{level: its yearly volatility}, e.g. {'low': '0.5 to 5%', ...}, from src/optimization/risk_levels.py, and
+    'today' (your current portfolio) as notebook 09 last found it."""
+    from src.optimization.risk_levels import RISK_LEVELS
+    found = {}
+    for level, row in RISK_LEVELS.iterrows():
+        low, high = 100 * row["From"], 100 * row["To"]
+        found[level] = f"{low:.3g} to {high:.3g}%" if np.isfinite(high) else f"over {low:.3g}%"
+    table = _latest_table("risk_levels.csv")
+    if table is not None and "Your_Portfolio" in table and len(today := table["Your_Portfolio"].dropna()):
+        found["today"] = str(today.iloc[0]).removeprefix("today ")
+    return found
+
+
+def class_shares():
+    """{class: today's share of the portfolio in %} as notebook 09 last found it; empty before its first run."""
+    table = _latest_table("input_summary.csv")
+    return {} if table is None or "Today_%" not in table else table["Today_%"].to_dict()
+
+
+def _latest_table(name):
+    """The table of this name that notebook 09 saved last; None if there is none."""
+    for day in dates("09"):
+        path = CHARTS / RESULTS["09"][0] / day / name
+        if path.is_file():
+            return pd.read_csv(path, index_col=0)
+    return None
+
+
+def bounds_problem(bounds, real_estate):
+    """What is wrong with class bounds {class: (lowest, highest)} in %, next to a fixed RealEstate share in %; None
+    if a portfolio can meet them."""
+    for name, (low, high) in bounds.items():
+        if low > high:
+            return f"{name}: the lowest share is above the highest."
+    free = 100 - real_estate
+    lowest, highest = (sum(pair[side] for pair in bounds.values()) for side in (0, 1))
+    if lowest > free:
+        return f"The lowest shares add up to {lowest:.4g}%, but only {free:.4g}% is free next to RealEstate."
+    if highest < free:
+        return f"The highest shares add up to {highest:.4g}%, but {free:.4g}% has to be placed next to RealEstate."
+    return None
 
 
 def read_table(path):

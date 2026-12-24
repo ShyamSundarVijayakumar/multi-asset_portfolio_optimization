@@ -1,4 +1,5 @@
-"""Home: headline figures of the portfolio, the latest saved dashboards and the state of the ETF holdings."""
+"""Home: headline figures of the portfolio, the latest saved dashboards and results, and the state of the ETF
+holdings."""
 import streamlit as st
 
 from src.app import pipeline, ui
@@ -11,14 +12,25 @@ def kpis(file_dates):
     return pipeline.portfolio_kpis()
 
 
-def open_or_run(run_key, page, path):
-    """Open and Run buttons under a dashboard card."""
-    left, right = st.columns(2)
-    if left.button("Open", key=f"open_{run_key}", type="primary", disabled=not path.exists(), **ui.FULL):
-        st.switch_page(page)
-    if right.button("Run again" if path.exists() else "Build now", key=f"run_{run_key}", **ui.FULL):
-        st.session_state["run"] = run_key      # the dashboard page runs the steps and shows their progress
-        st.switch_page(page)
+def run_button(label, numbers, key, help_text):
+    """A button that runs these notebooks in the background; disabled while a run goes on or with nothing to run."""
+    if st.button(label, key=key, disabled=active or not numbers, help=help_text, **ui.FULL):
+        pipeline.start_run(numbers)
+        st.rerun()
+
+
+def dashboard_card(column, icon, number, page, path, title, text):
+    """The card of a dashboard with its Open and Run buttons."""
+    info = statuses[number]
+    with column:
+        ui.card(icon, title, text, info["status"], ui.STATUS_TONE[info["status"]], ui.built(path),
+                info["reason"] or info["error"] or "")
+        left, right = st.columns([1, 1.45])
+        if left.button("Open", key=f"open_{number}", type="primary", disabled=not path.exists(), **ui.FULL):
+            st.switch_page(page)
+        with right:
+            run_button("Run again" if path.exists() else "Build now", [number], f"run_{number}",
+                       f"Runs notebook {number} in the background")
 
 
 ui.home_background()
@@ -37,21 +49,45 @@ ui.kpi_grid([
     ("Net realized PnL", ui.eur(k["realized"], signed=True), "closed positions, all years",
      "" if not k["realized"] else ("gain" if k["realized"] > 0 else "loss")),
     ("Data issues", "–" if k["issues"] is None else str(k["issues"]),
-     "see the Data Issues tab" if k["issues"] else "nothing to fix", "warn" if k["issues"] else ""),
+     "see the Data Issues tab in the portfolio dashboard" if k["issues"] else "nothing to fix",
+     "warn" if k["issues"] else ""),
 ])
 
+state = pipeline.run_state()
+active = bool(state and state["active"])
+statuses = pipeline.notebook_status(state)
+
 ui.section("Dashboards and tools")
-portfolio_col, risk_col, simulator_col = st.columns(3, gap="medium")
-with portfolio_col:
-    ui.card("portfolio", "Portfolio dashboard",
-            "Allocation, look-through exposure, PnL and income: notebook 02.",
-            *ui.build_status(pipeline.PORTFOLIO_DASHBOARD, pipeline.portfolio_inputs()))
-    open_or_run("portfolio", "app_pages/portfolio.py", pipeline.PORTFOLIO_DASHBOARD)
-with risk_col:
-    ui.card("risk", "Risk dashboard",
-            "Correlations, risk against return and portfolio risk figures: notebook 03.",
-            *ui.build_status(pipeline.RISK_DASHBOARD, [pipeline.POSITIONS]))
-    open_or_run("risk", "app_pages/risk.py", pipeline.RISK_DASHBOARD)
+portfolio_col, risk_col, optimization_col, simulator_col = st.columns(4, gap="medium")
+dashboard_card(portfolio_col, "portfolio", "02", "app_pages/portfolio.py", pipeline.PORTFOLIO_DASHBOARD,
+               "Portfolio dashboard", "Allocation, look-through exposure, PnL and income: notebook 02.")
+dashboard_card(risk_col, "risk", "03", "app_pages/risk.py", pipeline.RISK_DASHBOARD,
+               "Risk dashboard", "Correlations, risk against return and portfolio risk figures: notebook 03.")
+with optimization_col:
+    steps = [statuses[number] for number in pipeline.OPTIMIZATION]
+    stale = [info for info in steps if info["status"] in ("Out of date", "Failed", "Not run yet")]
+    if any(info["status"] == "In this run" for info in steps):
+        label, tone = "In this run", "run"
+    elif failed := sum(info["status"] == "Failed" for info in steps):
+        label, tone = f"{failed} failed", "loss"
+    elif all(info["status"] == "Not run yet" for info in steps):
+        label, tone = "Not run yet", "off"
+    elif stale:
+        label, tone = f"{len(stale)} out of date", "warn"
+    else:
+        label, tone = "Up to date", "ok"
+    last = max((info["ran"] for info in steps if info["ran"]), default=None)
+    ui.card("optimization", "Optimization", "Features, forecasts, covariance, NSGA-II, backtest and switching "
+            "plan: notebooks 04 to 11.", label, tone,
+            f"Last result {ui.when(last)} · {ui.ago(last)}" if last else "Not run yet")
+    left, right = st.columns([1, 1.45])
+    if left.button("Open", key="open_optimization", type="primary", **ui.FULL):
+        st.switch_page("app_pages/optimization.py")
+    with right:
+        # everything that is not up to date, from 02 on, as 04 reads the results of 02 and 03
+        run_button("Run out of date", [number for number, info in statuses.items()
+                                       if info["status"] in ("Out of date", "Failed", "Not run yet")],
+                   "run_optimization", "Runs every notebook that is not up to date, in order, in the background")
 with simulator_col:
     ui.card("simulator", "What-if simulator",
             "How a new asset would change the risk of the portfolio, before you buy it.",
@@ -72,8 +108,8 @@ else:
                      f"holdings file from the ETF provider when one is older than {ETF_REMINDER_DAYS} days.")
     with update_col.popover("Update all ETFs", **ui.POPOVER_FULL):
         st.markdown("Reads the holdings file of every ETF again and looks up each holding on Yahoo Finance, "
-                    "then rebuilds the portfolio dashboard. It can take a while: a second or two per holding.")
-        if st.button("Update all and rebuild", key="update_all", type="primary", **ui.FULL):
-            st.session_state["update_all_etfs"] = True     # the portfolio page runs its steps with every ETF
-            st.session_state["run"] = "portfolio"
-            st.switch_page("app_pages/portfolio.py")
+                    "then rebuilds the portfolio dashboard (notebook 02, in the background). It can take a while: "
+                    "a second or two per holding.")
+        if st.button("Update all and rebuild", key="update_all", type="primary", disabled=active, **ui.FULL):
+            pipeline.start_run(["02"], {"UPDATE_ALL_ETFS": "True"})
+            st.rerun()

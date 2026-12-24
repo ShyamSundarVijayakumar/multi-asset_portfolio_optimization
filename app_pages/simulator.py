@@ -59,12 +59,11 @@ def simulate(name, ticker, asset_class, isin, amount):
     pd.concat([df_p, sim_p], ignore_index=True).to_csv(P_PATH, index=False)
     pd.concat([df_m, sim_m], ignore_index=True).to_csv(M_PATH, index=False)
     try:
-        ok, log = ui.run_steps("Risk simulation", pipeline.RISK_STEPS, pipeline.RISK_DASHBOARD)
+        ok, _ = ui.run_steps("Risk simulation", pipeline.RISK_STEPS, pipeline.RISK_DASHBOARD)
     finally:
         for path, (content, stat) in originals.items():   # both files as before, whatever happened in the run,
             path.write_bytes(content)                          # with their old dates, so nothing looks changed
             os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns))
-    st.session_state["log_risk"] = log
     if ok:
         st.session_state["simulated"] = (name, pipeline.modified(pipeline.RISK_DASHBOARD))
         st.switch_page("app_pages/risk.py")
@@ -89,7 +88,11 @@ with form_col:
             asset_class = st.selectbox("Asset class", ["Equity (Stock)", "ETF", "Cryptocurrency", "Commodity"])
             isin = st.text_input("ISIN").strip()
             amount = st.number_input("Amount to invest (EUR)", min_value=250.0, step=100.0)
-            if st.button("Run the risk simulation", type="primary", **ui.FULL):
+            state = pipeline.run_state()
+            running = bool(state and state["active"])     # notebooks in the background write the same files
+            if running:
+                st.info("Notebooks are running: the simulation can start when they have finished.")
+            if st.button("Run the risk simulation", type="primary", disabled=running, **ui.FULL):
                 simulate(label.strip(), options[label], asset_class, isin, amount)
 with info_col:
     ui.card("simulator", "How it works",

@@ -8,5 +8,5 @@ simulated = st.session_state.get("simulated")     # (asset, when the simulation 
 if simulated and pipeline.modified(pipeline.RISK_DASHBOARD) != simulated[1]:
     del st.session_state["simulated"]
     simulated = None
-ui.dashboard_page("Risk dashboard", pipeline.RISK_DASHBOARD, pipeline.RISK_STEPS, [pipeline.POSITIONS],
-                  run_key="risk", note=f"Includes the simulated {simulated[0]}" if simulated else None)
+ui.dashboard_page("Risk dashboard", pipeline.RISK_DASHBOARD, "03",
+                  note=f"Includes the simulated {simulated[0]}" if simulated else None)

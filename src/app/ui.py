@@ -193,6 +193,36 @@ div:has(> .st-key-cc-run), div:has(> div > .st-key-cc-run), div:has(> div > div 
   .cc-etf-row { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .cc-etf-head { display: none; }
 }
+.cc-card.cc-grid { min-height: 0; padding: 6px 22px; }
+.cc-grid-row {
+  display: grid; gap: 16px; align-items: center; padding: 12px 0; border-bottom: 1px solid var(--cc-border);
+  font-size: 13.5px; line-height: 1.45; color: #e2e8f0; font-variant-numeric: tabular-nums; overflow-wrap: anywhere;
+}
+.cc-grid-row:last-child { border-bottom: none; }
+.cc-grid-row b { font-weight: 600; color: #f1f5f9; }
+.cc-grid-row small { display: block; margin-top: 2px; font-size: 12px; color: var(--cc-muted); }
+.cc-grid-head {
+  padding: 14px 0 10px; font-size: 11.5px; font-weight: 600; letter-spacing: .05em; text-transform: uppercase;
+  color: var(--cc-muted);
+}
+.cc-note { font-size: 13px; color: var(--cc-muted); }
+.cc-mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12.5px; }
+.cc-tags { display: flex; flex-wrap: wrap; gap: 6px; }
+.cc-tag {
+  padding: 2px 8px; border-radius: 6px; font-size: 11.5px; font-weight: 600; color: #93c5fd; white-space: nowrap;
+  background: rgba(37, 99, 235, 0.14); border: 1px solid rgba(59, 130, 246, 0.3);
+}
+.cc-strip {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; padding: 14px 20px; border-radius: 14px;
+  border: 1px solid var(--cc-border);
+  background: linear-gradient(180deg, rgba(22, 32, 54, 0.92), rgba(15, 23, 42, 0.92));
+}
+.cc-strip b { margin-right: 6px; font-size: 14px; font-weight: 650; color: #f1f5f9; }
+[data-testid="stMarkdownContainer"]:has(> .cc-strip) { margin-bottom: 0; }
+@media (max-width: 900px) {
+  .cc-grid-row { grid-template-columns: repeat(2, minmax(0, 1fr)) !important; }
+  .cc-grid-head { display: none; }
+}
 .cc-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 12px; }
 .cc-tool-title { font-size: 19px; font-weight: 700; letter-spacing: -.01em; color: #f8fafc; }
 .cc-tool-meta { font-size: 13px; color: var(--cc-muted); font-variant-numeric: tabular-nums; }
@@ -280,6 +310,39 @@ def etf_card(status):
     head = ('<div class="cc-etf-row cc-etf-head"><span>ETF</span><span>Holdings file</span><span>Last update</span>'
             '<span>Status</span></div>')
     st.markdown(f'<div class="cc-card cc-etf">{head}{"".join(rows)}</div>', unsafe_allow_html=True)
+
+
+def update_all_etfs(container, active):
+    """The Update all ETFs button in this container, which explains first what the full update does."""
+    with container.popover("Update all ETFs", **POPOVER_FULL):
+        st.markdown("Reads the holdings file of every ETF again and looks up each holding on Yahoo Finance, then "
+                    "rebuilds the portfolio dashboard (notebook 02, in the background). It can take a while: a second "
+                    "or two per holding.")
+        if st.button("Update all and rebuild", key="update_all", type="primary", disabled=active, **FULL):
+            pipeline.start_run(["02"], {"UPDATE_ALL_ETFS": "True"})
+            st.rerun()
+
+
+def grid_card(widths, head, rows):
+    """A card with a table whose cells wrap their text: `widths` are the CSS grid widths of its columns (e.g.
+    'minmax(0, 2fr) minmax(0, 1fr)'), `head` the column titles and `rows` lists of cells in HTML, escaped already."""
+    style = f'style="grid-template-columns: {widths}"'
+    html = (f'<div class="cc-grid-row cc-grid-head" {style}>{"".join(f"<span>{escape(t)}</span>" for t in head)}'
+            f'</div>')
+    html += "".join(f'<div class="cc-grid-row" {style}>{"".join(f"<div>{cell}</div>" for cell in row)}</div>'
+                    for row in rows)
+    st.markdown(f'<div class="cc-card cc-grid">{html}</div>', unsafe_allow_html=True)
+
+
+def tags(items):
+    """Small tags from (text, tip) pairs, e.g. notebook numbers or tickers; the tip shows when the mouse is on one."""
+    return ('<span class="cc-tags">' + "".join(f'<span class="cc-tag" title="{escape(tip)}">{escape(text)}</span>'
+                                               for text, tip in items) + "</span>")
+
+
+def moment_cell(moment, empty="–"):
+    """'24 Dec 2026, 13:41' with how long ago below it, for a grid card."""
+    return f"{when(moment)}<small>{ago(moment)}</small>" if moment else empty
 
 
 def _day(day):
@@ -432,8 +495,8 @@ def table_card(table, title, note, key):
 
 
 def column_formats(table):
-    """Formats by column name: EUR columns in euros, % columns as percentages, returns, volatilities and drawdowns
-    (shares of 1) as percentages, and weights between 0 and 1 as bars."""
+    """Formats by column name: EUR columns in euros, % columns as percentages, returns, volatilities, drawdowns and
+    shares (as shares of 1) as percentages, and weights between 0 and 1 as bars."""
     formats = {}
     for column in table.columns:
         values = table[column]
@@ -446,7 +509,8 @@ def column_formats(table):
             formats[column] = st.column_config.NumberColumn(format="%.2f%%")
         elif "weight" in name.lower() and len(values) and values.between(0, 1).all():
             formats[column] = st.column_config.ProgressColumn(format="percent", min_value=0.0, max_value=1.0)
-        elif any(word in name.lower() for word in ("return", "volatility", "drawdown")) and values.abs().lt(5).all():
+        elif (any(word in name.lower() for word in ("return", "volatility", "drawdown", "share"))
+              and values.abs().lt(5).all()):
             formats[column] = st.column_config.NumberColumn(format="percent")
     return formats
 

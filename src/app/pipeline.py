@@ -1,5 +1,6 @@
 """What the app runs and reads: the notebooks, the files they save, their status and the runs in the background."""
 import importlib
+import os
 import subprocess
 import sys
 import time
@@ -20,9 +21,10 @@ MAPPER = CONFIG_DIR / "yfinance_ticker_mapper.csv"
 TAX_FILES = [CONFIG_DIR / "tax_settings.csv", CONFIG_DIR / "tax_classification.csv"]
 
 # Each notebook: its title, the file under data/ that its run writes last (the newest match of the pattern), the
-# notebooks whose results it reads and the files you edit that it reads. A notebook is out of date when one of
-# these notebooks is not up to date or ran after it, or one of these files changed after it ran.
+# notebooks whose results it reads and the files you edit that it reads (see inputs_of). A notebook is out of date
+# when one of these notebooks is not up to date or ran after it, or one of these files changed after it ran.
 NOTEBOOKS = {
+    "01": ("Data extraction", "processed/portfolio_platform[1-4]_input.csv", [], []),   # its files: your statements
     "02": ("Portfolio tracker", "charts/Master_Dashboard.html", [], []),     # its files: portfolio_inputs()
     "03": ("Risk analysis", "charts/Master_Risk_Dashboard.html", ["02"],
            [MAPPER, PROCESSED_DIR / "portfolio_platform5_input.csv"]),
@@ -38,6 +40,15 @@ NOTEBOOKS = {
            [MAPPER, *TAX_FILES, CONFIG_DIR / "switch_overrides.csv"]),
 }
 OPTIMIZATION = ["04", "05", "06", "07", "08", "09", "10", "11"]
+# The statement sources of notebook 01: the .env name of each folder, the files notebook 01 reads in it (Source B
+# moves them to original_files_archive) and the file it writes for the source in data/processed. It finds Source A's
+# folder from the notebooks folder and the others under data/.
+SOURCES = {
+    "A": ("platform_1", ["*.pdf"], "portfolio_platform1_input.csv"),
+    "B": ("platform_2", ["*.pdf", "original_files_archive/*.pdf"], "portfolio_platform2_input.csv"),
+    "C": ("platform_3", ["*.csv"], "portfolio_platform3_input.csv"),
+    "D": ("platform_4", ["*.csv"], "portfolio_platform4_input.csv"),
+}
 # how a notebook's status reads as the reason why a later notebook is out of date
 _AS_REASON = {"Out of date": "is out of date", "Failed": "failed", "Not run yet": "has not run yet",
               "In this run": "runs now"}
@@ -75,7 +86,7 @@ def notebook_status(state=None):
     history = runner.read_json(runner.HISTORY_FILE) or {}
     in_run = [n for n in state["notebooks"] if n not in state["done"]] if state and state["active"] else []
     statuses = {}
-    for number, (_, _, reads, files) in NOTEBOOKS.items():      # in order: the notebooks it reads come first
+    for number, (_, _, reads, _) in NOTEBOOKS.items():          # in order: the notebooks it reads come first
         ran, attempt = last_result(number), history.get(number)
         info = {"ran": ran, "reason": None, "error": None, "details": None}
         if number in in_run:
@@ -96,8 +107,7 @@ def notebook_status(state=None):
                 info.update(status="Out of date", reason=reason)
                 break
             else:
-                changed = [path for path in (portfolio_inputs() if number == "02" else files)
-                           if path.exists() and modified(path) > ran]
+                changed = [path for path in inputs_of(number) if path.exists() and modified(path) > ran]
                 if changed:
                     info.update(status="Out of date", reason=f"{changed[0].name} changed after it ran")
         statuses[number] = info
@@ -190,6 +200,39 @@ def etf_status():
     """Each ETF's holdings file date, last update and status (src/data/ETF_holdings_enriched.py). Raises if the
     ETF settings in the .env file are missing."""
     return importlib.import_module("src.02_portfolio_tracker").etf_status()
+
+
+def inputs_of(number):
+    """The files you add or edit that a notebook reads: your statements for notebook 01, portfolio_inputs() for 02
+    and the files listed in NOTEBOOKS for the others."""
+    if number == "01":
+        corrections = isin_corrections()
+        return [path for source in SOURCES for path in statements(source)] + ([corrections] if corrections else [])
+    if number == "02":
+        return portfolio_inputs()
+    return NOTEBOOKS[number][3]
+
+
+def statement_folder(source):
+    """The folder of a statement source (SOURCES) as notebook 01 finds it; None if the .env file does not name it."""
+    name = os.getenv(SOURCES[source][0])
+    if not name:
+        return None
+    return (runner.NOTEBOOK_DIR if source == "A" else DATA_DIR) / name
+
+
+def statements(source):
+    """The statement files of a source that notebook 01 reads; none if its folder is not set or not found."""
+    folder = statement_folder(source)
+    if folder is None or not folder.is_dir():
+        return []
+    return sorted(path for pattern in SOURCES[source][1] for path in folder.glob(pattern) if path.is_file())
+
+
+def isin_corrections():
+    """The file of ISINs typed in from Source A scans, next to the Source A folder; None if that is not set."""
+    folder = statement_folder("A")
+    return folder.parent / "isin_corrections.csv" if folder else None
 
 
 def portfolio_inputs():

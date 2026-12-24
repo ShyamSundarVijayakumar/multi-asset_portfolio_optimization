@@ -48,12 +48,11 @@ def test_unknown_setting_runs_nothing(runs):
 
 @pytest.fixture
 def results(tmp_path, monkeypatch):
-    """Every notebook's result in a temporary data folder, each one newer than the one before (all up to date)."""
+    """Every notebook's result in a temporary data folder, each one newer than the one before (all up to date), and
+    no files you add or edit."""
     monkeypatch.setattr(pipeline, "DATA_DIR", tmp_path)
     monkeypatch.setattr(runner, "HISTORY_FILE", tmp_path / "history.json")
-    monkeypatch.setattr(pipeline, "portfolio_inputs", lambda: [])
-    monkeypatch.setattr(pipeline, "NOTEBOOKS", {number: (title, pattern, reads, []) for number, (title, pattern,
-                                                reads, _) in pipeline.NOTEBOOKS.items()})   # no files you edit
+    monkeypatch.setattr(pipeline, "inputs_of", lambda number: [])
     start = time.time() - 100 * 86400
     for step, number in enumerate(pipeline.NOTEBOOKS):
         write_result(tmp_path, number, start + step * 86400)
@@ -61,7 +60,7 @@ def results(tmp_path, monkeypatch):
 
 
 def write_result(data_dir, number, moment):
-    path = data_dir / pipeline.NOTEBOOKS[number][1].replace("*", "2026-12-01")
+    path = data_dir / pipeline.NOTEBOOKS[number][1].replace("*", "2026-12-01").replace("[1-4]", "1")
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("result")
     os.utime(path, (moment, moment))

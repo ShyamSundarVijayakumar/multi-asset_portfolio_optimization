@@ -48,7 +48,11 @@ def test_settings_and_outputs(tmp_path):
     nb = nbformat.v4.new_notebook(cells=[
         nbformat.v4.new_code_cell("%load_ext autoreload\nMAX_WEIGHT = 0.10   # cap per asset\n"
                                   "CHART_DIR = chart_dir(DATA_DIR, 'x')\nANNUAL_COLS = ['a', 'b']\n"
-                                  "CLASS_BOUNDS = {'Stocks': (0.2, 0.6),\n                'ETF': (0.2, 0.6)}"),
+                                  "CLASS_BOUNDS = {'Stocks': (0.2, 0.6),   # lowest and highest\n"
+                                  "                'ETF': (0.2, 0.6)}      # share of the portfolio\n"
+                                  "RISK_LEVEL = 'medium'   # 'low', 'medium'\n"
+                                  "                        # or a volatility such as 0.10\n"
+                                  "# NSGA-II\nPOP_SIZE, N_GEN = 200, 1000\nHORIZON = REBALANCE_EVERY = 20   # days"),
         nbformat.v4.new_markdown_cell("## Step 01"),
         nbformat.v4.new_code_cell("print('hi')", outputs=[
             nbformat.v4.new_output("stream", name="stdout", text="hi\n"),
@@ -57,8 +61,15 @@ def test_settings_and_outputs(tmp_path):
     path = tmp_path / "09_test.ipynb"
     nbformat.write(nb, path)
     table = results.settings(path)
-    assert list(table["Setting"]) == ["MAX_WEIGHT", "CLASS_BOUNDS"]     # no computed value, no list of columns
-    assert table.loc[0, "Value"] == "0.10" and table.loc[0, "Note"] == "cap per asset"
+    assert list(table["Setting"]) == ["MAX_WEIGHT", "CLASS_BOUNDS", "RISK_LEVEL", "POP_SIZE", "N_GEN", "HORIZON",
+                                      "REBALANCE_EVERY"]           # no computed value, no list of columns
+    rows = table.set_index("Setting")
+    assert (rows.loc["MAX_WEIGHT", "Value"], rows.loc["MAX_WEIGHT", "Note"]) == ("0.10", "cap per asset")
+    assert rows.loc["CLASS_BOUNDS", "Value"] == "{'Stocks': (0.2, 0.6), 'ETF': (0.2, 0.6)}"      # on one line
+    assert rows.loc["CLASS_BOUNDS", "Note"] == "lowest and highest share of the portfolio"
+    assert rows.loc["RISK_LEVEL", "Note"] == "'low', 'medium' or a volatility such as 0.10"
+    assert (rows.loc["N_GEN", "Value"], rows.loc["N_GEN", "Note"]) == ("1000", "NSGA-II")     # the comment above
+    assert (rows.loc["REBALANCE_EVERY", "Value"], rows.loc["REBALANCE_EVERY", "Note"]) == ("20", "days")
     assert results.outputs(path) == [("markdown", "## Step 01"), ("text", "hi\n"),
                                      ("error", ("KeyError", "'x'", "KeyError"))]
 

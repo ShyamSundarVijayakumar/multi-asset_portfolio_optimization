@@ -1,8 +1,10 @@
-"""Home: headline figures of the portfolio, the latest saved dashboards and results, and the state of the ETF
-holdings."""
+"""Home: headline figures of the portfolio, the latest saved dashboards and results, and the state of your
+statements and ETF holdings."""
+from html import escape
+
 import streamlit as st
 
-from src.app import pipeline, ui
+from src.app import inputs, pipeline, ui
 from src.config import ETF_REMINDER_DAYS
 
 
@@ -84,9 +86,10 @@ with optimization_col:
     if left.button("Open", key="open_optimization", type="primary", **ui.FULL):
         st.switch_page("app_pages/optimization.py")
     with right:
-        # everything that is not up to date, from 02 on, as 04 reads the results of 02 and 03
-        run_button("Run out of date", [number for number, info in statuses.items()
-                                       if info["status"] in ("Out of date", "Failed", "Not run yet")],
+        # everything that is not up to date, from 02 on, as 04 reads the results of 02 and 03 (notebook 01, which
+        # reads your statements, has its own button on the Inputs page)
+        run_button("Run out of date", [number for number, info in statuses.items() if number != "01"
+                                       and info["status"] in ("Out of date", "Failed", "Not run yet")],
                    "run_optimization", "Runs every notebook that is not up to date, in order, in the background")
 with simulator_col:
     ui.card("simulator", "What-if simulator",
@@ -95,7 +98,18 @@ with simulator_col:
     if st.button("Open", key="open_simulator", type="primary", **ui.FULL):
         st.switch_page("app_pages/simulator.py")
 
-ui.section("ETF holdings")
+ui.section("Inputs")
+chips = "".join(f'<span class="cc-chip {source["tone"]}">Source {source["source"]}: {escape(source["status"])}</span>'
+                for source in inputs.statement_sources())
+if statuses["01"]["status"] == "Failed":
+    chips = (f'<span class="cc-chip loss" title="{escape(statuses["01"]["error"] or "")}">Notebook 01 stopped</span>'
+             + chips)
+if waiting := inputs.scans_waiting():
+    chips += f'<span class="cc-chip warn">{len(waiting)} scan{"s" if len(waiting) > 1 else ""} wait for OCR</span>'
+strip_col, open_col = st.columns([5, 1], vertical_alignment="center")
+strip_col.markdown(f'<div class="cc-strip"><b>Statements</b>{chips}</div>', unsafe_allow_html=True)
+if open_col.button("Open inputs", key="open_inputs", **ui.FULL):
+    st.switch_page("app_pages/inputs.py")
 try:
     etf_status = pipeline.etf_status()
 except Exception as error:
@@ -106,10 +120,4 @@ else:
     note_col, update_col = st.columns([3, 1], vertical_alignment="center")
     note_col.caption(f"An ETF with a new holdings file is updated by the next portfolio run. Download a new "
                      f"holdings file from the ETF provider when one is older than {ETF_REMINDER_DAYS} days.")
-    with update_col.popover("Update all ETFs", **ui.POPOVER_FULL):
-        st.markdown("Reads the holdings file of every ETF again and looks up each holding on Yahoo Finance, "
-                    "then rebuilds the portfolio dashboard (notebook 02, in the background). It can take a while: "
-                    "a second or two per holding.")
-        if st.button("Update all and rebuild", key="update_all", type="primary", disabled=active, **ui.FULL):
-            pipeline.start_run(["02"], {"UPDATE_ALL_ETFS": "True"})
-            st.rerun()
+    ui.update_all_etfs(update_col, active)

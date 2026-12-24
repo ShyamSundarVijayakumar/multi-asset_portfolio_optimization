@@ -5,7 +5,9 @@ Notebooks save their charts and tables in data/charts/<folder>/<date>/; runs fro
 notebook in data/notebook_runs/<date>/ (see runner.py)."""
 import ast
 import base64
+import io
 import re
+import tokenize
 
 import nbformat
 import pandas as pd
@@ -204,31 +206,69 @@ def read_table(path):
 
 
 def settings(path):
-    """The settings of a notebook: its top-level NAME = value lines with a plain value (a number, text, list...),
-    with the comment written after them. Computed values and file paths are left out."""
+    """The settings of a notebook, or of a Python file such as src/config.py: its top-level NAME = value lines with
+    a plain value (a number, text, list...), also several names at once (A, B = 1, 2 or A = B = 1), with their
+    comment: the one on these lines and on the indented comment lines right after them, else the comment lines right
+    above them. Computed values and file paths are left out."""
+    if path.suffix == ".py":
+        sources = [path.read_text(encoding="utf-8")]
+    else:
+        sources = [cell.source for cell in nbformat.read(path, as_version=4).cells if cell.cell_type == "code"]
     rows = []
-    for cell in nbformat.read(path, as_version=4).cells:
-        if cell.cell_type != "code":
+    for source in sources:
+        rows += _settings_in(source)
+    return pd.DataFrame(rows, columns=["Setting", "Value", "Note"])
+
+
+def _settings_in(source):
+    """The settings in one piece of code, as {'Setting', 'Value', 'Note'} (see settings)."""
+    source = "\n".join("" if line.lstrip().startswith(("%", "!")) else line for line in source.splitlines())
+    try:
+        tree = ast.parse(source)
+        comments = {token.start[0]: token.string.lstrip("#").strip()
+                    for token in tokenize.generate_tokens(io.StringIO(source).readline)
+                    if token.type == tokenize.COMMENT}
+    except (SyntaxError, tokenize.TokenError):
+        return []
+    lines = source.splitlines()
+    rows = []
+    for node in tree.body:
+        if not isinstance(node, ast.Assign):
             continue
-        source = "\n".join("" if line.lstrip().startswith(("%", "!")) else line for line in cell.source.splitlines())
-        try:
-            tree = ast.parse(source)
-        except SyntaxError:
-            continue
-        lines = source.splitlines()
-        for node in tree.body:
-            if not (isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name)):
-                continue
-            name = node.targets[0].id
+        pairs = []                          # (name, value) for each name the line sets
+        for target in node.targets:
+            if isinstance(target, ast.Name):
+                pairs.append((target.id, node.value))
+            elif (isinstance(target, ast.Tuple) and isinstance(node.value, ast.Tuple)
+                  and len(target.elts) == len(node.value.elts)
+                  and all(isinstance(name, ast.Name) for name in target.elts)):
+                pairs += [(name.id, value) for name, value in zip(target.elts, node.value.elts)]
+        for name, value in pairs:
             if not re.fullmatch(r"[A-Z][A-Z0-9_]+", name) or name.endswith(_NOISE):
                 continue
             try:
-                ast.literal_eval(node.value)
-            except ValueError:
+                ast.literal_eval(value)
+            except (ValueError, TypeError):
                 continue
-            comment = lines[node.lineno - 1].partition("#")[2].strip()
-            rows.append({"Setting": name, "Value": ast.get_source_segment(source, node.value), "Note": comment})
-    return pd.DataFrame(rows, columns=["Setting", "Value", "Note"])
+            text = ast.get_source_segment(source, value)
+            rows.append({"Setting": name, "Value": text if "\n" not in text else ast.unparse(value),   # on one line
+                         "Note": _note(node, comments, lines)})
+    return rows
+
+
+def _note(node, comments, lines):
+    """The comment of an assignment (see settings), without lines that are only = or - signs."""
+    parts = [comments[number] for number in range(node.lineno, node.end_lineno + 1) if number in comments]
+    after = node.end_lineno + 1
+    while parts and after in comments and lines[after - 1][:1].isspace() and lines[after - 1].strip().startswith("#"):
+        parts.append(comments[after])
+        after += 1
+    if not parts:
+        above = node.lineno - 1
+        while above in comments and lines[above - 1].startswith("#"):
+            parts.insert(0, comments[above])
+            above -= 1
+    return " ".join(part for part in parts if re.search(r"\w", part))
 
 
 def outputs(path):

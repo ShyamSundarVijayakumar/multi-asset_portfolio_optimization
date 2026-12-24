@@ -3,15 +3,9 @@ streamlit run Home.py"""
 import streamlit as st
 
 from src.app import ui
-from src.utils import purge_simulations
 
 st.set_page_config(page_title="Portfolio Control Center", page_icon="📊", layout="wide")
 ui.apply_theme()
-
-# rows that a crashed simulation may have left in the positions and ticker mapper files, once per session
-if "purged" not in st.session_state:
-    purge_simulations()
-    st.session_state["purged"] = True
 
 page = st.navigation([
     st.Page("app_pages/overview.py", title="Home", icon=":material/space_dashboard:", default=True),

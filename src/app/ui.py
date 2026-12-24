@@ -13,13 +13,16 @@ from pathlib import Path
 import streamlit as st
 import streamlit.components.v1 as components
 
-from src.app import pipeline
+from src.app import pipeline, runner
 from src.config import ETF_REMINDER_DAYS
 
 ASSETS_DIR = Path(__file__).resolve().parents[2] / "assets"
 # the navigation bar sits at the top from Streamlit 1.46 on; older versions show it in the sidebar
 NAV_POSITION = "top" if tuple(int(p) for p in st.__version__.split(".")[:2]) >= (1, 46) else "sidebar"
 LOG_LINES = 200   # last lines of a run's log that the app shows
+# chip colour of each notebook status (pipeline.notebook_status)
+STATUS_TONE = {"Up to date": "ok", "Out of date": "warn", "Failed": "loss", "Not run yet": "off",
+               "In this run": "run"}
 # full-width buttons: width="stretch" in newer Streamlit versions, use_container_width in older ones
 FULL = {"width": "stretch"} if "width" in inspect.signature(st.button).parameters else {"use_container_width": True}
 POPOVER_FULL = ({"width": "stretch"} if "width" in inspect.signature(st.popover).parameters
@@ -82,7 +85,7 @@ header[data-testid="stHeader"] {
   border: 1px solid var(--cc-border);
   background: linear-gradient(180deg, rgba(22, 32, 54, 0.92), rgba(15, 23, 42, 0.92));
 }
-.cc-card { min-height: 190px; margin-bottom: 0.5rem; }
+.cc-card { display: flex; flex-direction: column; min-height: 246px; margin-bottom: 0.5rem; }
 .cc-card::before {
   content: ""; position: absolute; inset: 0 0 auto 0; height: 3px;
   background: linear-gradient(90deg, var(--cc-accent), rgba(37, 99, 235, 0));
@@ -94,7 +97,9 @@ header[data-testid="stHeader"] {
 }
 .cc-card-title { margin-top: 14px; font-size: 18px; font-weight: 650; color: #f1f5f9; }
 .cc-card-text { margin-top: 4px; font-size: 13.5px; line-height: 1.5; color: var(--cc-muted); }
-.cc-card-meta { margin-top: 14px; font-size: 12.5px; color: #cbd5e1; font-variant-numeric: tabular-nums; }
+.cc-card-meta {
+  margin-top: auto; padding-top: 14px; font-size: 12.5px; color: #cbd5e1; font-variant-numeric: tabular-nums;
+}
 .cc-chip {
   padding: 3px 10px; border-radius: 999px; border: 1px solid; font-size: 11.5px; font-weight: 600; white-space: nowrap;
 }
@@ -102,6 +107,47 @@ header[data-testid="stHeader"] {
 .cc-chip.warn { color: #fcd34d; border-color: rgba(245, 158, 11, 0.35); background: rgba(245, 158, 11, 0.10); }
 .cc-chip.off { color: var(--cc-muted); border-color: var(--cc-border); background: rgba(148, 163, 184, 0.08); }
 .cc-chip.loss { color: #fca5a5; border-color: rgba(239, 68, 68, 0.35); background: rgba(239, 68, 68, 0.10); }
+.cc-chip.run { color: #93c5fd; border-color: rgba(59, 130, 246, 0.45); background: rgba(37, 99, 235, 0.16); }
+.st-key-cc-run {
+  position: fixed; right: 22px; bottom: 22px; z-index: 1000; width: 380px; max-width: calc(100vw - 44px);
+  padding: 14px 16px 12px; border-radius: 16px; border: 1px solid rgba(59, 130, 246, 0.35); gap: 0.6rem;
+  background: rgba(15, 23, 42, 0.97); backdrop-filter: blur(14px); box-shadow: 0 18px 48px rgba(0, 0, 0, 0.5);
+}
+.cc-run-head { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; }
+.cc-run-head b { font-size: 14px; font-weight: 650; color: #f1f5f9; }
+.cc-run-head span, .cc-run-item i {
+  font-size: 12px; font-style: normal; color: var(--cc-muted); font-variant-numeric: tabular-nums; white-space: nowrap;
+}
+.cc-run-list { margin-top: 8px; font-size: 12.5px; color: #cbd5e1; }
+.cc-run-item { display: flex; justify-content: space-between; gap: 10px; padding: 3px 0; }
+.cc-run-item span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cc-run-item.done span { color: var(--cc-muted); }
+.cc-run-item.now span { color: #f8fafc; font-weight: 600; }
+.cc-run-item.now span::before { content: "● "; color: #60a5fa; animation: cc-pulse 1.4s ease-in-out infinite; }
+.cc-run-item.done span::before { content: "✓ "; color: var(--cc-gain); }
+.cc-run-item.next span::before { content: "○ "; color: var(--cc-muted); }
+@keyframes cc-pulse { 50% { opacity: 0.3; } }
+/* the wrappers around the fixed panel take no room (and no gap) in the page */
+div:has(> .st-key-cc-run), div:has(> div > .st-key-cc-run), div:has(> div > div > .st-key-cc-run) {
+  display: contents;
+}
+.st-key-cc-notebooks {
+  padding: 4px 22px 8px; border-radius: 18px; border: 1px solid var(--cc-border); gap: 0;
+  background: linear-gradient(180deg, rgba(22, 32, 54, 0.92), rgba(15, 23, 42, 0.92));
+}
+.st-key-cc-notebooks [data-testid="stHorizontalBlock"] { padding: 9px 0; border-bottom: 1px solid var(--cc-border); }
+.st-key-cc-notebooks [data-testid="stMarkdownContainer"] { margin-bottom: 0; }
+.cc-nb-group {
+  padding: 16px 0 4px; font-size: 11.5px; font-weight: 700; letter-spacing: .06em; text-transform: uppercase;
+  color: var(--cc-muted);
+}
+.cc-nb { font-size: 14px; color: #f1f5f9; font-weight: 600; }
+.cc-nb b { display: inline-block; min-width: 26px; color: #93c5fd; font-variant-numeric: tabular-nums; }
+.cc-nb small, .cc-nb-cell small {
+  display: block; margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-size: 12px; font-weight: 400; color: var(--cc-muted);
+}
+.cc-nb-cell { font-size: 13px; color: #e2e8f0; font-variant-numeric: tabular-nums; }
 .cc-card.cc-etf { min-height: 0; padding: 6px 22px; }
 .cc-etf-row {
   display: grid; grid-template-columns: minmax(0, 2.4fr) minmax(0, 1.2fr) minmax(0, 1.2fr) minmax(0, 2.2fr);
@@ -144,6 +190,9 @@ _ICON = ('<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="cu
 ICONS = {
     "portfolio": _ICON.format('<path d="M21.21 15.89A10 10 0 1 1 8 2.83"/><path d="M22 12A10 10 0 0 0 12 2v10z"/>'),
     "risk": _ICON.format('<path d="M22 12h-4l-3 9L9 3l-3 9H2"/>'),
+    "optimization": _ICON.format('<circle cx="6" cy="6" r="2"/><circle cx="18" cy="12" r="2"/>'
+                                 '<circle cx="6" cy="18" r="2"/><path d="M8 6h3a3 3 0 0 1 3 3v1"/>'
+                                 '<path d="M8 18h3a3 3 0 0 0 3-3v-1"/><path d="M14 12h2"/>'),
     "simulator": _ICON.format('<path d="M10 2v7.5L4.7 20.5a1 1 0 0 0 .9 1.5h12.8a1 1 0 0 0 .9-1.5L14 9.5V2"/>'
                               '<path d="M8.5 2h7"/><path d="M7 16h10"/>'),
 }
@@ -181,10 +230,11 @@ def section(title):
     st.markdown(f'<div class="cc-section">{escape(title)}</div>', unsafe_allow_html=True)
 
 
-def card(icon, title, text, chip, tone, meta):
-    """A card for one area of the app; its buttons follow below it."""
+def card(icon, title, text, label, tone, meta, tip=""):
+    """A card for one area of the app, with a chip (label, tone); its buttons follow below it. `tip` shows when the
+    mouse is on the chip."""
     st.markdown(f'<div class="cc-card"><div class="cc-card-top"><span class="cc-icon">{ICONS[icon]}</span>'
-                f'<span class="cc-chip {tone}">{escape(chip)}</span></div>'
+                f'<span class="cc-chip {tone}" title="{escape(tip)}">{escape(label)}</span></div>'
                 f'<div class="cc-card-title">{escape(title)}</div><div class="cc-card-text">{escape(text)}</div>'
                 f'<div class="cc-card-meta">{escape(meta)}</div></div>', unsafe_allow_html=True)
 
@@ -217,14 +267,23 @@ def _day(day):
     return f"{day:%d %b %Y}<small>{ago_text}</small>"
 
 
-def build_status(path, inputs):
-    """(chip, tone, meta) of a saved result: up to date, inputs changed since, or not built yet."""
-    built = pipeline.modified(path)
-    if built is None:
-        return "Not built yet", "off", "Not built yet"
-    if pipeline.inputs_changed(path, inputs):
-        return "Inputs changed since", "warn", f"Built {when(built)} · {ago(built)}"
-    return "Up to date", "ok", f"Built {when(built)} · {ago(built)}"
+def chip(status, tip=""):
+    """A coloured chip for a notebook status (pipeline.notebook_status)."""
+    return f'<span class="cc-chip {STATUS_TONE[status]}" title="{escape(tip or "")}">{escape(status)}</span>'
+
+
+def built(path):
+    """'Built 21 Dec 2026, 01:26 · 2 days ago', or 'Not built yet'."""
+    moment = pipeline.modified(path)
+    return f"Built {when(moment)} · {ago(moment)}" if moment else "Not built yet"
+
+
+def failure(info):
+    """The error of a notebook's failed run, with its details below."""
+    st.error(f"The last run failed: {info['error']}")
+    if info["details"]:
+        with st.expander("Details"):
+            st.code(tail(info["details"]), language="text")
 
 
 def when(moment):
@@ -268,42 +327,38 @@ def run_steps(title, steps, output):
             except Exception:
                 log.write(traceback.format_exc())
                 status.update(label=f"{title}: step {number} failed ({label})", state="error", expanded=True)
-                st.code(_tail(log.getvalue()), language="text")
+                st.code(tail(log.getvalue()), language="text")
                 return False, log.getvalue()
         if not output.exists() or output.stat().st_mtime == before:
             status.update(label=f"{title}: {output.name} was not written", state="error", expanded=True)
-            st.code(_tail(log.getvalue()), language="text")
+            st.code(tail(log.getvalue()), language="text")
             return False, log.getvalue()
         status.update(label=f"{title}: done", state="complete", expanded=False)
     return True, log.getvalue()
 
 
-def dashboard_page(title, path, steps, inputs, run_key, note=None):
-    """A saved dashboard over the whole window, with its date, a log of the last run and a button that rebuilds
-    it. `run_key` names this dashboard for the Run buttons on Home."""
+def dashboard_page(title, path, number, note=None):
+    """A saved dashboard over the whole window, with its status and date and a button that runs its notebook
+    (number) again in the background."""
     st.markdown(_FULL_WINDOW, unsafe_allow_html=True)
-    if message := st.session_state.pop(f"toast_{run_key}", None):
-        st.toast(message)
-    requested = st.session_state.pop("run", None) == run_key
-    chip, tone, meta = build_status(path, inputs)
-    info, log_col, open_col, run_col = st.columns([7, 1.5, 1.7, 1.5], vertical_alignment="center")
+    state = pipeline.run_state()
+    active = bool(state and state["active"])
+    info = pipeline.notebook_status(state)[number]
+    meta = built(path) + (f" · {info['reason']}" if info["reason"] else "")
+    info_col, open_col, run_col = st.columns([8.5, 1.7, 1.5], vertical_alignment="center")
     note_chip = f'<span class="cc-chip warn">{escape(note)}</span>' if note else ""
-    info.markdown(f'<div class="cc-toolbar"><span class="cc-tool-title">{escape(title)}</span>'
-                  f'<span class="cc-chip {tone}">{escape(chip)}</span>{note_chip}'
-                  f'<span class="cc-tool-meta">{escape(meta)}</span></div>', unsafe_allow_html=True)
-    if log := st.session_state.get(f"log_{run_key}"):
-        with log_col.popover("Last run log", **POPOVER_FULL):
-            st.code(_tail(log), language="text")
-    if open_col.button("Open in browser", key=f"open_{run_key}", disabled=not path.exists(), **FULL):
+    info_col.markdown(f'<div class="cc-toolbar"><span class="cc-tool-title">{escape(title)}</span>'
+                      f'{chip(info["status"], info["error"])}{note_chip}<span class="cc-tool-meta">{escape(meta)}'
+                      f'</span></div>', unsafe_allow_html=True)
+    if open_col.button("Open in browser", key=f"open_{number}", disabled=not path.exists(), **FULL):
         if not webbrowser.open(path.resolve().as_uri()):
             st.toast("No browser could be opened on this computer.")
-    if run_col.button("Run again" if path.exists() else "Build now", key=f"run_{run_key}", type="primary",
-                      **FULL) or requested:
-        ok, log = run_steps(title, steps, path)
-        st.session_state[f"log_{run_key}"] = log
-        if ok:
-            st.session_state[f"toast_{run_key}"] = f"{title} rebuilt"
-            st.rerun()
+    if run_col.button("Run again" if path.exists() else "Build now", key=f"run_{number}", type="primary",
+                      disabled=active, help="Runs notebook " + number + " in the background", **FULL):
+        pipeline.start_run([number])
+        st.rerun()
+    if info["status"] == "Failed":
+        failure(info)
     if path.exists():
         html = _read(str(path), path.stat().st_mtime)
         if hasattr(st, "iframe"):        # newer Streamlit versions, which are removing components.v1.html
@@ -312,11 +367,77 @@ def dashboard_page(title, path, steps, inputs, run_key, note=None):
             components.html(html, height=900, scrolling=True)
     else:
         st.markdown(f'<div class="cc-empty"><div class="cc-card-title">No {escape(title.lower())} yet</div>'
-                    f'<div class="cc-card-text">Build it with the button above: it runs the steps of the notebook '
-                    f'and can take a few minutes.</div></div>', unsafe_allow_html=True)
+                    f'<div class="cc-card-text">Build it with the button above: it runs notebook {number} in the '
+                    f'background, which can take a few minutes.</div></div>', unsafe_allow_html=True)
 
 
-def _tail(text):
+def run_panel():
+    """While notebooks run: a panel in the bottom right corner of every page with their progress, the log and a Stop
+    button. It refreshes every two seconds; when the run ends, the page reloads with a message about it."""
+    state = pipeline.run_state()
+    if state and state["active"]:
+        st.session_state["watched_run"] = state["started"]
+        _live_panel()
+    elif state and st.session_state.get("watched_run") == state["started"]:
+        del st.session_state["watched_run"]
+        for key in [key for key in st.session_state if key.startswith("tick_")]:
+            del st.session_state[key]        # the Optimization page ticks again what is not up to date now
+        _announce(state)
+
+
+@st.fragment(run_every=2)
+def _live_panel():
+    state = pipeline.run_state()
+    if not (state and state["active"]):
+        st.rerun()                           # the whole page, with the new results
+    now = datetime.now()
+    numbers, done = state["notebooks"], state["done"]
+    current = state["current"]
+    items = []
+    for number in numbers:
+        name = escape(pipeline.title(number) if number in pipeline.NOTEBOOKS else number)
+        if number in done:
+            items.append(f'<div class="cc-run-item done"><span>{name}</span><i>{runner.duration(done[number])}</i>'
+                         f'</div>')
+        elif number == current:
+            seconds = (now - datetime.fromisoformat(state["current_started"])).total_seconds()
+            cells = f"cell {state['cell']} of {state['cells']} · " if state["cells"] else ""
+            items.append(f'<div class="cc-run-item now"><span>{name}</span><i>{cells}{runner.duration(seconds)}</i>'
+                         f'</div>')
+        else:
+            items.append(f'<div class="cc-run-item next"><span>{name}</span><i>waiting</i></div>')
+    with st.container(key="cc-run"):
+        total = (now - datetime.fromisoformat(state["started"])).total_seconds()
+        st.markdown(f'<div class="cc-run-head"><b>Running notebooks</b><span>{len(done) + 1} of {len(numbers)} · '
+                    f'{runner.duration(total)}</span></div><div class="cc-run-list">{"".join(items)}</div>',
+                    unsafe_allow_html=True)
+        share = state["cell"] / state["cells"] if state["cells"] else 0
+        st.progress(min((len(done) + share) / len(numbers), 1.0))
+        log_col, stop_col = st.columns(2)
+        with log_col.popover("Log", **POPOVER_FULL):
+            log = runner.LOG_FILE.read_text(encoding="utf-8", errors="replace") if runner.LOG_FILE.exists() else ""
+            st.code(tail(log) or "Nothing printed yet.", language="text")
+        if stop_col.button("Stop", key="cc-stop", **FULL):
+            pipeline.stop_run()
+            st.rerun()
+
+
+def _announce(state):
+    """A message when a run that this session watched has ended."""
+    failed = state.get("failed")
+    if state.get("error") == "Stopped":
+        st.toast("The run was stopped.", icon="⏹️")
+    elif state.get("error"):
+        where = pipeline.title(failed) if failed in pipeline.NOTEBOOKS else "The run"
+        st.toast(f"{where} failed: {state['error']}", icon="⚠️")
+    else:
+        numbers = state["notebooks"]
+        what = pipeline.title(numbers[0]) if len(numbers) == 1 else f"{len(numbers)} notebooks"
+        seconds = (datetime.fromisoformat(state["finished"]) - datetime.fromisoformat(state["started"])).total_seconds()
+        st.toast(f"{what} finished in {runner.duration(seconds)}.", icon="✅")
+
+
+def tail(text):
     return "\n".join(text.strip().splitlines()[-LOG_LINES:])
 
 

@@ -6,6 +6,7 @@ import streamlit as st
 
 from src.app import inputs, pipeline, ui
 from src.config import ETF_REMINDER_DAYS
+from src.data.ocr import scans_waiting
 
 
 @st.cache_data(show_spinner=False)
@@ -104,7 +105,7 @@ chips = "".join(f'<span class="cc-chip {source["tone"]}">Source {source["source"
 if statuses["01"]["status"] == "Failed":
     chips = (f'<span class="cc-chip loss" title="{escape(statuses["01"]["error"] or "")}">Notebook 01 stopped</span>'
              + chips)
-if waiting := inputs.scans_waiting():
+if waiting := scans_waiting():
     chips += f'<span class="cc-chip warn">{len(waiting)} scan{"s" if len(waiting) > 1 else ""} wait for OCR</span>'
 strip_col, open_col = st.columns([5, 1], vertical_alignment="center")
 strip_col.markdown(f'<div class="cc-strip"><b>Statements</b>{chips}</div>', unsafe_allow_html=True)

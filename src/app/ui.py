@@ -570,7 +570,7 @@ def live_panel():
     current = state["current"]
     items = []
     for number in numbers:
-        name = escape(pipeline.title(number) if number in pipeline.NOTEBOOKS else number)
+        name = escape(pipeline.title(number))
         if number in done:
             items.append(f'<div class="cc-run-item done"><span>{name}</span><i>{runner.duration(done[number])}</i>'
                          f'</div>')
@@ -603,7 +603,7 @@ def _announce(state):
     if state.get("error") == "Stopped":
         st.toast("The run was stopped.", icon="⏹️")
     elif state.get("error"):
-        where = pipeline.title(failed) if failed in pipeline.NOTEBOOKS else "The run"
+        where = pipeline.title(failed) if failed else "The run"
         st.toast(f"{where} failed: {state['error']}", icon="⚠️")
     else:
         numbers = state["notebooks"]

@@ -60,8 +60,8 @@ def modified(path):
 
 
 def title(number):
-    """'09 NSGA-II optimization'."""
-    return f"{number} {NOTEBOOKS[number][0]}"
+    """'09 NSGA-II optimization'. Notebook 00 is not in NOTEBOOKS: it only runs when scans wait for OCR."""
+    return f"{number} {'Scans to searchable PDFs' if number == '00' else NOTEBOOKS[number][0]}"
 
 
 def last_result(number):

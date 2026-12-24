@@ -12,6 +12,7 @@ import src.app.inputs as inputs
 import src.app.pipeline as pipeline
 import src.app.results as results
 import src.app.runner as runner
+from src.data.ocr import scans_waiting
 
 
 def write(path, text="x", days=0):
@@ -58,7 +59,7 @@ def test_statement_sources(project):
     assert [path.name for path in sources["A"]["new"]] == ["OCR_new.pdf"] and sources["A"]["rows"] == 2
     assert [path.name for path in sources["B"]["files"]] == ["new-note.pdf", "old-note-1.pdf", "old-note-2.pdf"]
     assert sources["B"]["folder"] == project / "data" / "raw" / "B"          # as notebook 01 finds it: under data/
-    assert [path.name for path in inputs.scans_waiting()] == ["scan_1.pdf", "scan_2"]
+    assert [path.name for path in scans_waiting()] == ["scan_1.pdf", "scan_2"]
 
 
 def test_new_statements_make_notebook_01_out_of_date(project):

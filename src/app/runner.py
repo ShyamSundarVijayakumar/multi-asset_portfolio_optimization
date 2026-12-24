@@ -8,6 +8,7 @@ The app's run buttons start it. From PowerShell, in the project folder:
 --set changes the line NAME = ... of the notebook for this run only. A notebook that fails stops the run, as the
 notebooks after it would use its old results. Everything is written to data/notebook_runs:
     <date>/<notebook>.ipynb   each executed notebook with its outputs (<notebook>_failed.ipynb if it failed)
+    <date>/Master_...html     a copy of the dashboard notebooks 02 and 03 built, for earlier dates in the app
     state.json                how far the current or last run got; the app reads it while the run goes on
     history.json              the last run of every notebook: when it finished, how long it took, the error if any
     run.log                   what the notebooks of the last run printed
@@ -15,6 +16,7 @@ notebooks after it would use its old results. Everything is written to data/note
 import json
 import os
 import re
+import shutil
 import sys
 import time
 import traceback
@@ -28,6 +30,8 @@ STATE_FILE = RUNS_DIR / "state.json"
 HISTORY_FILE = RUNS_DIR / "history.json"
 LOG_FILE = RUNS_DIR / "run.log"
 _COLOURS = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")       # colour codes in the kernel's error messages
+# the dashboards of notebooks 02 and 03 under data/, kept with each run of them
+DASHBOARDS = {"02": "charts/Master_Dashboard.html", "03": "charts/Master_Risk_Dashboard.html"}
 
 
 def notebook_paths():
@@ -163,6 +167,8 @@ def run(numbers, settings=None):
             _log(details)
             return _finish(state, number, error)
         state["done"][number] = seconds
+        if number in DASHBOARDS and (DATA_DIR / DASHBOARDS[number]).is_file():
+            shutil.copy2(DATA_DIR / DASHBOARDS[number], folder)
         _log(f"=== {name}: done in {duration(seconds)} ===")
     return _finish(state)
 

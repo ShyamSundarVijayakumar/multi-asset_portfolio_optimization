@@ -10,10 +10,11 @@ from datetime import date, datetime
 from html import escape
 from pathlib import Path
 
+import pandas as pd
 import streamlit as st
 import streamlit.components.v1 as components
 
-from src.app import pipeline, runner
+from src.app import pipeline, results, runner
 from src.config import ETF_REMINDER_DAYS
 
 ASSETS_DIR = Path(__file__).resolve().parents[2] / "assets"
@@ -27,6 +28,7 @@ STATUS_TONE = {"Up to date": "ok", "Out of date": "warn", "Failed": "loss", "Not
 FULL = {"width": "stretch"} if "width" in inspect.signature(st.button).parameters else {"use_container_width": True}
 POPOVER_FULL = ({"width": "stretch"} if "width" in inspect.signature(st.popover).parameters
                 else {"use_container_width": True})
+STRETCH = {"width": "stretch"} if "width" in inspect.signature(st.segmented_control).parameters else {}
 
 _THEME = """<style>
 :root {
@@ -148,6 +150,28 @@ div:has(> .st-key-cc-run), div:has(> div > .st-key-cc-run), div:has(> div > div 
   font-size: 12px; font-weight: 400; color: var(--cc-muted);
 }
 .cc-nb-cell { font-size: 13px; color: #e2e8f0; font-variant-numeric: tabular-nums; }
+[class*="st-key-cc-fig-"] {
+  padding: 18px 20px 14px; border-radius: 18px; background: #ffffff; gap: 0.6rem;
+  border: 1px solid rgba(148, 163, 184, 0.35); box-shadow: 0 10px 30px rgba(2, 6, 23, 0.35);
+}
+[class*="st-key-cc-fig-"] .cc-out-title { color: #0f172a; }
+[class*="st-key-cc-fig-"] .cc-out-note { color: #475569; }
+[class*="st-key-cc-tab-"] {
+  padding: 18px 20px 14px; border-radius: 18px; border: 1px solid var(--cc-border); gap: 0.6rem;
+  background: linear-gradient(180deg, rgba(22, 32, 54, 0.92), rgba(15, 23, 42, 0.92));
+}
+[class*="st-key-cc-fig-"] [data-testid="stMarkdownContainer"],
+[class*="st-key-cc-tab-"] [data-testid="stMarkdownContainer"] { margin-bottom: 0; }
+.cc-out-title { font-size: 16px; font-weight: 700; color: #f1f5f9; letter-spacing: -0.01em; }
+.cc-out-note { font-size: 13px; line-height: 1.5; color: var(--cc-muted); }
+.cc-out-head { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin: 0.4rem 0 0.2rem; }
+.cc-out-head b { font-size: 22px; font-weight: 750; color: #f8fafc; letter-spacing: -0.01em; }
+.cc-out-head span.cc-path { font-size: 12.5px; color: var(--cc-muted); }
+.cc-out-html { overflow-x: auto; }
+.cc-out-html table { border-collapse: collapse; border: none; font-size: 13px; font-variant-numeric: tabular-nums; }
+.cc-out-html th, .cc-out-html td { padding: 6px 12px; border: none; border-bottom: 1px solid var(--cc-border); }
+.cc-out-html th { color: var(--cc-muted); font-weight: 600; text-align: left; }
+.cc-out-html td { color: #e2e8f0; text-align: right; }
 .cc-card.cc-etf { min-height: 0; padding: 6px 22px; }
 .cc-etf-row {
   display: grid; grid-template-columns: minmax(0, 2.4fr) minmax(0, 1.2fr) minmax(0, 1.2fr) minmax(0, 2.2fr);
@@ -344,12 +368,22 @@ def dashboard_page(title, path, number, note=None):
     state = pipeline.run_state()
     active = bool(state and state["active"])
     info = pipeline.notebook_status(state)[number]
-    meta = built(path) + (f" · {info['reason']}" if info["reason"] else "")
-    info_col, open_col, run_col = st.columns([8.5, 1.7, 1.5], vertical_alignment="center")
-    note_chip = f'<span class="cc-chip warn">{escape(note)}</span>' if note else ""
+    info_col, date_col, open_col, run_col = st.columns([7, 1.5, 1.7, 1.5], vertical_alignment="center")
+    copies = {copy.parent.name: copy for copy in runner.RUNS_DIR.glob(f"*/{path.name}")}   # kept by runs from the app
+    day = date_col.selectbox("Date", ["Latest", *sorted(copies, reverse=True)], key=f"date_{number}",
+                             label_visibility="collapsed", format_func=lambda day: day if day == "Latest" else
+                             f"{datetime.strptime(day, '%Y-%m-%d'):%d %b %Y}")
+    shown = copies.get(day)
+    if shown is None:
+        meta = built(path) + (f" · {info['reason']}" if info["reason"] else "")
+        status_chip = chip(info["status"], info["error"])
+    else:
+        meta, path = f"Saved with the run of {when(pipeline.modified(shown))}", shown
+        status_chip = '<span class="cc-chip off">Earlier run</span>'
+    note_chip = f'<span class="cc-chip warn">{escape(note)}</span>' if note and shown is None else ""
     info_col.markdown(f'<div class="cc-toolbar"><span class="cc-tool-title">{escape(title)}</span>'
-                      f'{chip(info["status"], info["error"])}{note_chip}<span class="cc-tool-meta">{escape(meta)}'
-                      f'</span></div>', unsafe_allow_html=True)
+                      f'{status_chip}{note_chip}<span class="cc-tool-meta">{escape(meta)}</span></div>',
+                      unsafe_allow_html=True)
     if open_col.button("Open in browser", key=f"open_{number}", disabled=not path.exists(), **FULL):
         if not webbrowser.open(path.resolve().as_uri()):
             st.toast("No browser could be opened on this computer.")
@@ -360,15 +394,80 @@ def dashboard_page(title, path, number, note=None):
     if info["status"] == "Failed":
         failure(info)
     if path.exists():
-        html = _read(str(path), path.stat().st_mtime)
-        if hasattr(st, "iframe"):        # newer Streamlit versions, which are removing components.v1.html
-            st.iframe(html, height=900)
-        else:
-            components.html(html, height=900, scrolling=True)
+        html_frame(_read(str(path), path.stat().st_mtime), 900)
     else:
         st.markdown(f'<div class="cc-empty"><div class="cc-card-title">No {escape(title.lower())} yet</div>'
                     f'<div class="cc-card-text">Build it with the button above: it runs notebook {number} in the '
                     f'background, which can take a few minutes.</div></div>', unsafe_allow_html=True)
+
+
+def html_frame(html, height):
+    """An HTML page (a dashboard or an interactive chart) in a frame of this height."""
+    if hasattr(st, "iframe"):        # newer Streamlit versions, which are removing components.v1.html
+        st.iframe(html, height=height)
+    else:
+        components.html(html, height=height, scrolling=True)
+
+
+def chart_card(path, title, note, key):
+    """A saved chart on a light card (the notebooks draw them on white): title above, its one line below. A PNG is
+    shown as an image, an HTML chart as the interactive chart it is."""
+    with st.container(key=f"cc-fig-{key}"):
+        st.markdown(f'<div class="cc-out-title">{escape(title)}</div>', unsafe_allow_html=True)
+        if path.suffix == ".html":
+            html_frame(_read(str(path), path.stat().st_mtime), 560)
+        else:
+            st.image(str(path), width="stretch")
+        st.markdown(f'<div class="cc-out-note">{escape(note)}</div>', unsafe_allow_html=True)
+
+
+def table_card(table, title, note, key):
+    """A saved table on a card: title above, its one line below, euro and percent formats and bars for weights."""
+    with st.container(key=f"cc-tab-{key}"):
+        st.markdown(f'<div class="cc-out-title">{escape(title)}</div>', unsafe_allow_html=True)
+        st.dataframe(table, column_config=column_formats(table), hide_index=isinstance(table.index, pd.RangeIndex),
+                     height=min(36 + 35 * len(table), 420))
+        if note:
+            st.markdown(f'<div class="cc-out-note">{escape(note)}</div>', unsafe_allow_html=True)
+
+
+def column_formats(table):
+    """Formats by column name: EUR columns in euros, % columns as percentages, returns, volatilities and drawdowns
+    (shares of 1) as percentages, and weights between 0 and 1 as bars."""
+    formats = {}
+    for column in table.columns:
+        values = table[column]
+        if not pd.api.types.is_numeric_dtype(values) or pd.api.types.is_bool_dtype(values):
+            continue
+        name, values = str(column), values.dropna()
+        if "EUR" in name.upper():
+            formats[column] = st.column_config.NumberColumn(format="euro")
+        elif "%" in name:
+            formats[column] = st.column_config.NumberColumn(format="%.2f%%")
+        elif "weight" in name.lower() and len(values) and values.between(0, 1).all():
+            formats[column] = st.column_config.ProgressColumn(format="percent", min_value=0.0, max_value=1.0)
+        elif any(word in name.lower() for word in ("return", "volatility", "drawdown")) and values.abs().lt(5).all():
+            formats[column] = st.column_config.NumberColumn(format="percent")
+    return formats
+
+
+def notebook_output(path):
+    """A notebook's text and outputs without its code, as it ran (path: an executed copy)."""
+    for kind, content in results.outputs(path):
+        if kind == "markdown":
+            st.markdown(content, unsafe_allow_html=True)
+        elif kind == "text":
+            st.code(tail(content), language="text")
+        elif kind == "image":
+            st.image(content)               # its own size, as in the notebook
+        elif kind == "html":
+            st.html(f'<div class="cc-out-html">{content}</div>')
+        elif kind == "plotly":
+            st.plotly_chart(content)
+        else:
+            name, value, trace = content
+            st.error(f"{name}: {value}")
+            st.code(tail(trace), language="text")
 
 
 def run_panel():

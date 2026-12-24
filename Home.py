@@ -18,6 +18,7 @@ page = st.navigation([
     st.Page("app_pages/portfolio.py", title="Portfolio", icon=":material/donut_large:"),
     st.Page("app_pages/risk.py", title="Risk", icon=":material/monitoring:"),
     st.Page("app_pages/optimization.py", title="Optimization", icon=":material/model_training:"),
+    st.Page("app_pages/inputs.py", title="Inputs", icon=":material/input:"),
     st.Page("app_pages/simulator.py", title="Simulator", icon=":material/science:"),
 ], position=ui.NAV_POSITION)
 ui.run_panel()          # the progress of running notebooks, on every page
